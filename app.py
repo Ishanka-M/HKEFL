@@ -1368,7 +1368,8 @@ REF_COL_WIDTHS = [7.9, 16.0, 16.1, 9.1, 98.1, 7.2, 9.2, 15.5, 8.6, 8.6, 10.8, 6.
 REF_HDR_FILL, REF_DATA_FILL, REF_TOTAL_FILL = '#404040', '#F6C6AD', '#46B1E1'
 
 # Load ID තිබිය හැකි inventory columns (macro: Column C = "Cust Po Number")
-PL_LOAD_COLS = ['Cust Po Number', 'Customer Po Number', 'Load Id', 'Order Number', 'Store Order Number']
+PL_LOAD_COLS = ['Generated Load ID', 'Cust Po Number', 'Customer Po Number', 'Load Id', 'Order Number',
+                'Store Order Number']
 
 
 def _blank(v) -> bool:
@@ -1404,7 +1405,7 @@ def _key(v) -> str:
     return s.upper()
 
 
-def read_sheet_with_header(file, must_have, max_scan=20, inventory=False):
+def read_sheet_with_header(file, must_have, max_scan=20, inventory=False, sheet_name=0):
     """Header row එක auto-detect කර DataFrame එක ගනී (macro: 'Rows(1).Delete' / 'Rows(1:7).Delete').
     must_have = header row එකේ තිබිය යුතු column නම් (case/space ignore)."""
     file.seek(0)
@@ -1412,7 +1413,7 @@ def read_sheet_with_header(file, must_have, max_scan=20, inventory=False):
     if name.endswith('.csv'):
         raw = pd.read_csv(file, header=None, dtype=object, keep_default_na=False)
     else:
-        raw = pd.read_excel(file, header=None, dtype=object, keep_default_na=False)
+        raw = pd.read_excel(file, header=None, dtype=object, keep_default_na=False, sheet_name=sheet_name)
     file.seek(0)
     need = {_norm_col_key(m) for m in must_have}
     hdr_idx = None
@@ -1481,24 +1482,297 @@ def _load_match_mask(inv_df, load_ids):
     return mask
 
 
+@st.cache_data(show_spinner=False, max_entries=8)
+def cached_read_sheet(data: bytes, name: str, must_have: tuple):
+    """read_sheet_with_header — bytes අනුව cache (widget එකක් වෙනස් කරන හැම පාරම file නැවත කියවන්නේ නෑ)."""
+    f = io.BytesIO(data)
+    f.name = name
+    return read_sheet_with_header(f, list(must_have))
+
+
+# ── License_Plate_Contents (Körber) — Allocation = Load ID, Quantity × 1000 ──────
+LP_QTY_DIVISOR = 1000
+
+
+def _upc(v):
+    """'657001322701-GRN-1506784' → '657001322701' (Pick report Supplier එකේ GRN suffix)."""
+    return re.sub(r'-GRN-.*$', '', sv(v).strip(), flags=re.IGNORECASE)
+
+
+PICK_SHEET_PREFS = ['physicalpickreport', 'pickreport']
+
+
+@st.cache_data(show_spinner=False, max_entries=8)
+def read_pick_report(data: bytes, name: str):
+    """WMS_REQ-*.xlsx → 'Physical Pick_Report' sheet (නැත්නම් 'Pick_Report'). Returns (df, sheet)."""
+    f = io.BytesIO(data)
+    f.name = name
+    if name.lower().endswith('.csv'):
+        return read_sheet_with_header(f, ['Pallet', 'Actual Qty']), 'CSV'
+    sheets = pd.ExcelFile(f).sheet_names
+    order = []
+    for pref in PICK_SHEET_PREFS:
+        order += [sh for sh in sheets if _norm_col_key(sh) == pref and sh not in order]
+    order += [sh for sh in sheets if 'pick' in sh.lower() and sh not in order]
+    order += [sh for sh in sheets if sh not in order]
+    for sh in order:
+        df = read_sheet_with_header(f, ['Pallet', 'Actual Qty'], sheet_name=sh)
+        if df is not None and not df.empty:
+            return df, sh
+    return None, None
+
+
+def prepare_pick_report(pk):
+    """Pick report → PL source rows. Ref No (Pallet) = Gen Pallet ID ඇත්නම් එය, නැත්නම් Pallet.
+    Supplier GRN suffix ඉවත් කරයි. Actual Qty = pick කළ qty."""
+    pk = pk.copy()
+    c_pal, c_gen = _col(pk, 'Pallet'), _col(pk, 'Gen Pallet ID')
+    c_sup = _col(pk, 'Supplier')
+    pk['Orig Pallet'] = pk[c_pal].map(sv)
+    if c_gen:
+        gen = pk[c_gen].map(sv).str.strip()
+        pk[c_pal] = gen.where(gen != '', pk[c_pal].map(sv))
+    if c_sup:
+        pk[c_sup] = pk[c_sup].map(_upc)
+    return pk
+
+
+def build_pick_verify(pick_f, lp, load_ids):
+    """License Plate (Quantity/1000) vs Physical Pick_Report — Ref (Gen Pallet ID / Pallet) අනුව."""
+    pats = _id_pats(load_ids)
+    lp_f = lp[lp['Allocation'].map(lambda a: any(p.search(a) for p in pats))].reset_index(drop=True)
+    c_pal, c_q, c_sup = _col(pick_f, 'Pallet'), _col(pick_f, 'Actual Qty'), _col(pick_f, 'Supplier')
+    c_lid = _col(pick_f, 'Generated Load ID') or _col(pick_f, 'Load Id')
+    c_loc, c_lot = _col(pick_f, 'Location Id'), _col(pick_f, 'Lot Number')
+    pq, pinfo = {}, {}
+    for _, r in pick_f.iterrows():
+        k = _key(r[c_pal])
+        pq[k] = pq.get(k, 0) + (_num(r[c_q], 0) or 0)
+        pinfo.setdefault(k, r)
+    rows, seen = [], set()
+    for _, a in lp_f.iterrows():
+        k = _key(a['Pallet'])
+        seen.add(k)
+        q = pq.get(k)
+        status = ('NOT IN PICK REPORT' if q is None
+                  else 'MATCHED' if abs(q - a['LP Qty']) < 1e-9 else 'QTY MISMATCH')
+        inf = pinfo.get(k)
+        rows.append({'Load ID': a['Load ID'], 'Pallet': a['Pallet'], 'Lot Number': a['Lot Number'],
+                     'Location': a['Location'],
+                     'UPC': _int_if_whole(inf[c_sup]) if inf is not None and c_sup else '',
+                     'Allocated Qty (LP/1000)': _int_if_whole(a['LP Qty']),
+                     'Pick Report Qty': '' if q is None else _int_if_whole(q),
+                     'Status': status})
+    for k, q in pq.items():
+        if k not in seen:
+            inf = pinfo[k]
+            rows.append({'Load ID': sv(inf[c_lid]) if c_lid else '', 'Pallet': sv(inf[c_pal]),
+                         'Lot Number': sv(inf[c_lot]) if c_lot else '',
+                         'Location': sv(inf[c_loc]) if c_loc else '',
+                         'UPC': _int_if_whole(inf[c_sup]) if c_sup else '',
+                         'Allocated Qty (LP/1000)': '', 'Pick Report Qty': _int_if_whole(q),
+                         'Status': 'NOT ALLOCATED IN KORBER'})
+    return pd.DataFrame(rows, columns=['Load ID', 'Pallet', 'Lot Number', 'Location', 'UPC',
+                                       'Allocated Qty (LP/1000)', 'Pick Report Qty', 'Status'])
+
+
+def prepare_lp(lp_df):
+    """LP report normalize: Pallet, Lot, Location, LP Qty (= Quantity / 1000), Allocation, Load ID."""
+    c_lp, c_alloc = _col(lp_df, 'License Plate'), _col(lp_df, 'Allocation')
+    c_q, c_lot, c_loc = _col(lp_df, 'Quantity'), _col(lp_df, 'Lot Number'), _col(lp_df, 'Location')
+    out = pd.DataFrame({
+        'Pallet':     lp_df[c_lp].map(sv).str.strip(),
+        'Lot Number': lp_df[c_lot].map(sv) if c_lot else '',
+        'Location':   lp_df[c_loc].map(sv) if c_loc else '',
+        'LP Qty':     lp_df[c_q].map(lambda v: (_num(v, 0) or 0) / LP_QTY_DIVISOR) if c_q else 0.0,
+        'Allocation': lp_df[c_alloc].map(sv).str.strip(),
+    })
+    out['Load ID'] = out['Allocation'].map(
+        lambda a: (re.search(r'(SO-.+)$', a, re.IGNORECASE).group(1)
+                   if re.search(r'(SO-.+)$', a, re.IGNORECASE) else a))
+    return out[out['Pallet'] != ''].reset_index(drop=True)
+
+
+def lp_load_ids(lp) -> list:
+    if lp is None or lp.empty:
+        return []
+    a = lp[~lp['Allocation'].str.lower().isin(['storage', ''])]
+    return sorted(a['Load ID'].unique().tolist())
+
+
+def _id_pats(load_ids):
+    return [re.compile(r'(?<![A-Za-z0-9])' + re.escape(l.strip()) + r'(?![A-Za-z0-9])', re.IGNORECASE)
+            for l in load_ids if l.strip()]
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _db_pick_snapshot():
+    """System DB: master_pick_data + master_partial_data (attributes + system pick qty)."""
+    try:
+        mp = DBManager.read_table("master_pick_data")
+    except Exception:
+        mp = pd.DataFrame()
+    try:
+        pp = DBManager.read_table("master_partial_data")
+    except Exception:
+        pp = pd.DataFrame()
+    return mp, pp
+
+
+def build_alloc_inventory(inv_full, lp, load_ids, use_db=True):
+    """Load ID එකට allocate වූ pallets (LP report) → Packing List එකට inventory rows.
+    Attributes: ① Inventory Report → ② System DB pick data (Gen Pallet ID → original pallet)
+    Qty = LP Quantity / 1000 (allocate කළ හරියටම qty — partial pallets ද නිවැරදි)."""
+    pats = _id_pats(load_ids)
+    lp_f = lp[lp['Allocation'].map(lambda a: any(p.search(a) for p in pats))].reset_index(drop=True)
+    inv_cols = list(inv_full.columns)
+    c_pal = _col(inv_full, 'Pallet')
+    inv_by_pal = {}
+    for _, r in inv_full.iterrows():
+        inv_by_pal.setdefault(_key(r[c_pal]), r)
+
+    mp, pp = _db_pick_snapshot() if use_db else (pd.DataFrame(), pd.DataFrame())
+    db_by_pal, gen_to_pal = {}, {}
+    if not mp.empty and 'Pallet' in mp.columns:
+        for _, r in mp.iloc[::-1].iterrows():               # අලුත්ම record එක
+            db_by_pal.setdefault(_key(r['Pallet']), r)
+    if not pp.empty and 'Gen Pallet ID' in pp.columns:
+        for _, r in pp.iterrows():
+            if not _blank(r['Gen Pallet ID']):
+                gen_to_pal.setdefault(_key(r['Gen Pallet ID']), _key(r.get('Pallet', '')))
+
+    rows, srcs = [], []
+    for _, a in lp_f.iterrows():
+        k = _key(a['Pallet'])
+        base, src = inv_by_pal.get(k), 'Inventory Report'
+        if base is None:
+            orig = gen_to_pal.get(k)
+            if orig is None:
+                m = re.match(r'^(.+)-P\d{1,6}$', k)        # 2017000208A-P0001 → 2017000208A
+                orig = m.group(1) if m else None
+            base = inv_by_pal.get(orig) if orig else None
+            src = 'Inventory Report (orig pallet)'
+            if base is None:
+                base = db_by_pal.get(k) if k in db_by_pal else (db_by_pal.get(orig) if orig else None)
+                src = 'System DB'
+        rec = {c: '' for c in inv_cols}
+        if base is not None:
+            bmap = {_norm_col_key(i): i for i in base.index}
+            for c in inv_cols:
+                bc = bmap.get(_norm_col_key(c))
+                if bc is not None:
+                    rec[c] = base[bc]
+        else:
+            src = 'Not found'
+            rec[_col(inv_full, 'Lot Number') or 'Lot Number'] = a['Lot Number']
+        rec[c_pal] = a['Pallet']
+        rec[_col(inv_full, 'Actual Qty') or 'Actual Qty'] = a['LP Qty']
+        if _col(inv_full, 'Location Id'):
+            rec[_col(inv_full, 'Location Id')] = a['Location']
+        rec['__Load ID'] = a['Load ID']
+        rows.append(rec)
+        srcs.append(src)
+    out = pd.DataFrame(rows, columns=inv_cols + ['__Load ID']) if rows else pd.DataFrame(columns=inv_cols)
+    if rows:
+        out['__src'] = srcs
+    return out, lp_f
+
+
+def build_alloc_verify(inv_full, lp_f, load_ids, use_db=True):
+    """Allocation verify — Körber LP (Quantity/1000) vs System pick (master_pick_data / partial)
+    vs Inventory Report, pallet එකෙන් pallet එකට."""
+    pats = _id_pats(load_ids)
+    c_pal, c_q = _col(inv_full, 'Pallet'), _col(inv_full, 'Actual Qty')
+    c_sup = _col(inv_full, 'Supplier')
+    inv_q = {_key(r[c_pal]): _num(r[c_q], 0) for _, r in inv_full.iterrows()} if c_pal and c_q else {}
+
+    sys_q, sys_upc = {}, {}
+    mp, pp = _db_pick_snapshot() if use_db else (pd.DataFrame(), pd.DataFrame())
+    gen_for = {}                                            # (orig pallet, load) → gen id
+    if not pp.empty and {'Gen Pallet ID', 'Pallet', 'Load ID'}.issubset(pp.columns):
+        for _, r in pp.iterrows():
+            if any(p.search(sv(r['Load ID'])) for p in pats) and not _blank(r['Gen Pallet ID']):
+                gen_for[(_key(r['Pallet']), sv(r['Load ID']))] = _key(r['Gen Pallet ID'])
+    if not mp.empty and 'Pallet' in mp.columns:
+        lcol = 'Generated Load ID' if 'Generated Load ID' in mp.columns else 'Load Id'
+        if lcol in mp.columns:
+            sel = mp[mp[lcol].map(lambda v: any(p.search(sv(v)) for p in pats))]
+            for _, r in sel.iterrows():
+                pk, lid = _key(r['Pallet']), sv(r[lcol])
+                k = gen_for.get((pk, lid), pk)              # partial pick → Gen Pallet ID එකෙන්
+                sys_q[k] = sys_q.get(k, 0) + (_num(r.get('Actual Qty'), 0) or 0)
+                sys_upc[k] = _int_if_whole(r.get('Supplier'))
+
+    rows = []
+    for _, a in lp_f.iterrows():
+        k = _key(a['Pallet'])
+        lpq = a['LP Qty']
+        sq = sys_q.get(k)
+        if not use_db or not sys_q:
+            status = 'ALLOCATED' if lpq > 0 else 'ZERO QTY'
+        elif sq is None:
+            status = 'NOT IN SYSTEM PICK'
+        elif abs(sq - lpq) < 1e-9:
+            status = 'MATCHED'
+        else:
+            status = 'QTY MISMATCH'
+        rows.append({'Load ID': a['Load ID'], 'Pallet': a['Pallet'], 'Lot Number': a['Lot Number'],
+                     'Location': a['Location'], 'UPC': sys_upc.get(k, ''),
+                     'Allocated Qty (LP/1000)': _int_if_whole(lpq),
+                     'System Pick Qty': '' if sq is None else _int_if_whole(sq),
+                     'Inventory Report Qty': '' if k not in inv_q else _int_if_whole(inv_q[k]),
+                     'Status': status})
+    lp_keys = {_key(p) for p in lp_f['Pallet']}
+    for k, q in sys_q.items():
+        if k not in lp_keys:
+            rows.append({'Load ID': '', 'Pallet': k, 'Lot Number': '', 'Location': '', 'UPC': sys_upc.get(k, ''),
+                         'Allocated Qty (LP/1000)': '', 'System Pick Qty': _int_if_whole(q),
+                         'Inventory Report Qty': '' if k not in inv_q else _int_if_whole(inv_q[k]),
+                         'Status': 'PICKED BUT NOT ALLOCATED'})
+    return pd.DataFrame(rows, columns=['Load ID', 'Pallet', 'Lot Number', 'Location', 'UPC',
+                                       'Allocated Qty (LP/1000)', 'System Pick Qty',
+                                       'Inventory Report Qty', 'Status'])
+
+
+def alloc_verify_to_excel(ver_df, cmp_df) -> bytes:
+    out = io.BytesIO()
+    with pd.ExcelWriter(out, engine='xlsxwriter') as w:
+        wb = w.book
+        hdr = wb.add_format({'bold': True, 'bg_color': '#404040', 'font_color': '#FFFFFF', 'border': 1})
+        bad = wb.add_format({'bg_color': '#FFC7CE'})
+        for name, df in (('Allocation_Verify', ver_df), ('UPC_Comparison', cmp_df)):
+            df.to_excel(w, sheet_name=name, index=False)
+            ws = w.sheets[name]
+            for ci, c in enumerate(df.columns):
+                ws.write(0, ci, c, hdr)
+                ws.set_column(ci, ci, 20)
+            if len(df):
+                sc = xl_col_to_name(list(df.columns).index('Status'))
+                ws.conditional_format(1, 0, len(df), len(df.columns) - 1, {
+                    'type': 'formula', 'format': bad,
+                    'criteria': f'=AND(${sc}2<>"MATCHED",${sc}2<>"ALLOCATED")'})
+            ws.freeze_panes(1, 0)
+    return out.getvalue()
+
+
 def build_comparison(req_f, inv_f):
     """Module4 RenameAndCompareFiles — UPC අනුව Cus Qty vs Inv Qty."""
     inv_up, cus_up = _col(inv_f, 'Supplier'), 'Product UPC'
     inv_q = _col(inv_f, 'Actual Qty')
     cus = {}
     for _, r in req_f.iterrows():
-        k = _key(r[cus_up])
+        k = _key(_upc(r[cus_up]))
         cus[k] = cus.get(k, 0) + (_num(r['PICK QTY'], 0) or 0)
     inv = {}
     if inv_up and inv_q:
         for _, r in inv_f.iterrows():
-            k = _key(r[inv_up])
+            k = _key(_upc(r[inv_up]))
             inv[k] = inv.get(k, 0) + (_num(r[inv_q], 0) or 0)
     rows = []
     # macro එක inventory keys විතරයි බැලුවේ — Customer ඉල්ලලා inventory එකේ නැති UPC ත් දැන් පෙන්වයි
     for k in list(inv.keys()) + [k for k in cus if k not in inv]:
         c, i = cus.get(k, 0), inv.get(k, 0)
-        rows.append({'ID': _int_if_whole(k), 'Cus Qty': _int_if_whole(c), 'Inv Qty': _int_if_whole(i),
+        rows.append({'ID': _int_if_whole(k) if k else '(UPC not found)', 'Cus Qty': _int_if_whole(c), 'Inv Qty': _int_if_whole(i),
                      'Status': 'MATCHED' if abs(c - i) < 1e-9 else 'MISMATCH'})
     return pd.DataFrame(rows, columns=['ID', 'Cus Qty', 'Inv Qty', 'Status'])
 
@@ -1515,7 +1789,7 @@ def build_packing_list(inv_full, inv_f, req_f, sl_value):
     first = req_f.iloc[0] if not req_f.empty else pd.Series(dtype=object)
     by_upc = {}
     for _, r in req_f.iterrows():
-        by_upc.setdefault(_key(r['Product UPC']), r)
+        by_upc.setdefault(_key(_upc(r['Product UPC'])), r)
 
     def _v(row, col):
         return row[col] if col and col in row.index else None
@@ -1526,7 +1800,7 @@ def build_packing_list(inv_full, inv_f, req_f, sl_value):
 
     rows = []
     for n, (_, it) in enumerate(inv_f.iterrows(), start=1):
-        upc = _v(it, c_sup)
+        upc = _upc(_v(it, c_sup))
         rq = by_upc.get(_key(upc), first)
         plant = sv(_v(it, c_plant))
         so_po, season = (plant.split('~', 1) + [''])[:2] if '~' in plant else (plant, '')
@@ -1535,7 +1809,8 @@ def build_packing_list(inv_full, inv_f, req_f, sl_value):
             'Ref No.': sv(_v(it, c_pal)),
             'Item': None,
             'SL OR NON SL': sl_value,
-            'Order Ref.': _int_if_whole(rq.get('SO Number')) if len(rq) else None,
+            'Order Ref.': (_int_if_whole(rq.get('SO Number')) if len(rq)
+                           else _int_if_whole(_v(it, g('SO Number'))) if g('SO Number') else None),
             'Composition': sv(_v(it, c_desc)) or None,
             'SO Cust Order Number': sv(rq.get('SO Cust Order Number', '')) or None if len(rq) else None,
             'Customer': sv(rq.get('Cust Name', '')) or None if len(rq) else None,
@@ -3560,15 +3835,42 @@ if app_header():
 
         # ───────────────────────── 1. PACKING LIST ─────────────────────────────
         with pl_tab:
-            u1, u2 = st.columns(2)
-            pl_inv_file = u1.file_uploader("Inventory Report (Körber export)", type=['xlsx', 'csv'],
-                                           key="pl_inv_up")
+            pl_src = st.radio(
+                "Pallet data source", ["pick", "inv"], horizontal=True, key="pl_src",
+                format_func=lambda k: {"pick": "📋 Physical Pick_Report (WMS_REQ file) — Recommended",
+                                       "inv": "📦 Inventory Report + License Plate Allocation"}[k])
+            u1, u2, u3 = st.columns(3)
+            if pl_src == "pick":
+                pl_inv_file = u1.file_uploader("WMS Pick Report (WMS_REQ-*.xlsx)", type=['xlsx', 'csv'],
+                                               key="pl_pick_up",
+                                               help="'Physical Pick_Report' sheet එක auto-select වේ")
+            else:
+                pl_inv_file = u1.file_uploader("Inventory Report (Körber export)", type=['xlsx', 'csv'],
+                                               key="pl_inv_up")
             pl_req_file = u2.file_uploader("Customer Requirement (CustR / Req)", type=['xlsx', 'csv'],
                                            key="pl_req_up")
+            pl_lp_file = u3.file_uploader("License Plate Contents (Allocation verify)", type=['xlsx', 'csv'],
+                                          key="pl_lp_up",
+                                          help="Allocation column = Load ID · Quantity එක 1000න් බෙදේ")
 
             if pl_inv_file and pl_req_file:
-                pl_inv = read_sheet_with_header(pl_inv_file, ['Pallet', 'Actual Qty'])
-                pl_req_raw = read_sheet_with_header(pl_req_file, ['Product UPC'])
+                if pl_src == "pick":
+                    _pk, _pk_sheet = read_pick_report(pl_inv_file.getvalue(), pl_inv_file.name)
+                    pl_inv = prepare_pick_report(_pk) if _pk is not None else None
+                    if pl_inv is not None:
+                        st.caption(f"📄 Sheet: **{_pk_sheet}** · rows **{len(pl_inv)}** · Ref No = Gen Pallet ID "
+                                   "(partial නම්) / Pallet · QTY = Actual Qty")
+                else:
+                    pl_inv = cached_read_sheet(pl_inv_file.getvalue(), pl_inv_file.name, ('Pallet', 'Actual Qty'))
+                pl_req_raw = cached_read_sheet(pl_req_file.getvalue(), pl_req_file.name, ('Product UPC',))
+                pl_lp = None
+                if pl_lp_file:
+                    _lp_raw = cached_read_sheet(pl_lp_file.getvalue(), pl_lp_file.name,
+                                                ('License Plate', 'Allocation'))
+                    if _lp_raw is None:
+                        st.error("❌ License Plate Contents file එකේ 'License Plate' / 'Allocation' columns නෑ.")
+                        st.stop()
+                    pl_lp = prepare_lp(_lp_raw)
                 if pl_inv is None:
                     st.error("❌ Inventory file එකේ 'Pallet' / 'Actual Qty' header row එක හම්බුනේ නෑ.")
                     st.stop()
@@ -3590,10 +3892,12 @@ if app_header():
 
                 # ── Load IDs (Module3 InputBox වෙනුවට) ──
                 st.markdown("##### 1️⃣ Load ID(s) තෝරන්න")
-                lid_opts = extract_load_ids(pl_inv)
+                lid_opts = sorted(set(extract_load_ids(pl_inv)) | set(lp_load_ids(pl_lp)))
                 lc1, lc2 = st.columns([2, 1])
-                sel_lids = lc1.multiselect("Inventory එකේ ඇති Load IDs", lid_opts, key="pl_lids",
-                                           help="Cust Po Number / Customer Po Number / Load Id columns වලින්")
+                sel_lids = lc1.multiselect("Inventory / License Plate (Allocation) එකේ ඇති Load IDs",
+                                           lid_opts, key="pl_lids",
+                                           help="LP report එකේ Allocation (HKEFL-SO-...) සහ inventory එකේ "
+                                                "Cust Po Number / Customer Po Number / Load Id columns වලින්")
                 extra = lc2.text_input("හෝ type කරන්න (comma වලින් වෙන් කර)", key="pl_lids_txt",
                                        placeholder="SO-23359-11, SO-23359-12")
                 load_ids = list(dict.fromkeys(sel_lids + [x.strip() for x in extra.split(',') if x.strip()]))
@@ -3612,69 +3916,197 @@ if app_header():
 
                 req_f = pl_req[pl_req['SO Number'].map(sv).isin(sel_so)
                                & pl_req['Country Name'].map(sv).isin(sel_ctry)].reset_index(drop=True)
+                use_db_attr = st.checkbox(
+                    "Inventory Report එකේ නැති allocated pallets වල details (UPC, Style...) system DB "
+                    "pick data එකෙන් ගන්න", value=True, key="pl_use_db") \
+                    if (pl_lp is not None and pl_src == "inv") else False
+
                 inv_mask = _load_match_mask(pl_inv, load_ids)
                 inv_f = pl_inv[inv_mask].reset_index(drop=True)
+                lp_f = None
+                if pl_lp is not None and load_ids and pl_src == "inv":
+                    # ── LP Allocation = Load ID → allocate වූ pallets (Qty = Quantity/1000) ──
+                    alloc_inv, lp_f = build_alloc_inventory(pl_inv, pl_lp, load_ids, use_db=use_db_attr)
+                    if not alloc_inv.empty:
+                        _pc = _col(pl_inv, 'Pallet')
+                        _have = set(alloc_inv[_pc].map(_key))
+                        inv_f = pd.concat([alloc_inv, inv_f[~inv_f[_pc].map(_key).isin(_have)]],
+                                          ignore_index=True)
 
                 m1, m2, m3, m4 = st.columns(4)
                 m1.metric("Load IDs", len(load_ids))
-                m2.metric("Inventory pallets (filtered)", len(inv_f))
+                m2.metric("Pallets (filtered)", len(inv_f))
                 m3.metric("Requirement lines (filtered)", len(req_f))
                 m4.metric("Req Qty", f"{pd.to_numeric(req_f['PICK QTY'].map(sv).str.replace(',', ''), errors='coerce').sum():,.0f}")
+
+                if lp_f is not None and '__src' in inv_f.columns:
+                    _src_cnt = inv_f['__src'].fillna('Inventory Report (Load ID column)').value_counts()
+                    st.caption("Pallet details source: " + " · ".join(f"{k}: **{v}**" for k, v in _src_cnt.items()))
+                    if 'Not found' in _src_cnt.index:
+                        st.warning(f"⚠️ Pallets **{int(_src_cnt['Not found'])}** ක details (UPC/Style) හම්බුනේ නෑ — "
+                                   "Inventory Report එකේත් system DB එකේත් නෑ.")
 
                 with st.expander("🔎 Filtered requirement preview", expanded=False):
                     st.dataframe(req_f.astype(str), use_container_width=True, hide_index=True)
 
-                if st.button("⚙️ Generate Packing List", type="primary", use_container_width=True,
+                if st.button("⚙️ Generate Packing List(s)", type="primary", use_container_width=True,
                              disabled=not load_ids or req_f.empty):
                     if inv_f.empty:
                         st.error("❌ තෝරපු Load ID(s) වලට ගැලපෙන inventory rows නෑ.")
                     else:
-                        cmp_df = build_comparison(req_f, inv_f)
-                        pl_df, n_filled = build_packing_list(pl_inv, inv_f, req_f, sl_value)
-                        tag = re.sub(r'[^A-Za-z0-9_-]+', '_', '_'.join(load_ids))[:60]
+                        # ══ Load ID එකකට වෙනම PL / Comparison / Verify ══
                         ts = datetime.now().strftime('%Y%m%d_%H%M')
-                        st.session_state['pl_result'] = {
-                            'cmp': cmp_df, 'pl': pl_df, 'filled': n_filled,
-                            'pl_bytes': pl_to_excel(pl_df), 'cmp_bytes': comparison_to_excel(cmp_df),
-                            'pl_name': f"PL_{tag}_{ts}.xlsx", 'cmp_name': f"Final_Summary_{ts}.xlsx",
-                        }
+                        results, no_rows = [], []
+                        c_ctry_inv = _col(inv_f, 'Country Name')
+                        for lid in load_ids:
+                            _m = _load_match_mask(inv_f, [lid])
+                            if '__Load ID' in inv_f.columns:
+                                _m |= inv_f['__Load ID'].map(sv).str.upper() == lid.upper()
+                            inv_l = inv_f[_m].reset_index(drop=True)
+                            if inv_l.empty:
+                                no_rows.append(lid)
+                                continue
+                            # requirement → මේ Load ID එකේ SO Number (+ Country) පමණක්
+                            req_l = req_f[req_f['SO Number'].map(lambda so: bool(so) and bool(re.search(
+                                r'(?<![A-Za-z0-9])' + re.escape(so) + r'(?![A-Za-z0-9])', lid, re.IGNORECASE)))]
+                            if c_ctry_inv and not req_l.empty:
+                                _ctr = set(inv_l[c_ctry_inv].map(sv).str.upper()) - {''}
+                                _rc = req_l[req_l['Country Name'].map(sv).str.upper().isin(_ctr)]
+                                req_l = _rc if not _rc.empty else req_l
+                            req_fallback = req_l.empty          # වෙන SO එකක data ගන්නේ නෑ
+                            req_l = req_l.reset_index(drop=True)
 
-            res = st.session_state.get('pl_result')
-            if res:
+                            cmp_df = build_comparison(req_l, inv_l)
+                            _inv_pl = inv_l.drop(columns=[c for c in ('__src', '__Load ID') if c in inv_l.columns])
+                            pl_df, n_filled = build_packing_list(pl_inv, _inv_pl, req_l, sl_value)
+                            ver_df = None
+                            if pl_lp is not None:
+                                if pl_src == "pick":
+                                    ver_df = build_pick_verify(inv_l, pl_lp, [lid])
+                                elif lp_f is not None:
+                                    _pat = _id_pats([lid])
+                                    _lpl = lp_f[lp_f['Allocation'].map(lambda a: any(p.search(a) for p in _pat))]
+                                    ver_df = build_alloc_verify(pl_inv, _lpl.reset_index(drop=True), [lid],
+                                                                use_db=use_db_attr)
+                            tag = re.sub(r'[^A-Za-z0-9_-]+', '_', lid)[:60]
+                            results.append({
+                                'lid': lid, 'req_fallback': req_fallback,
+                                'cmp': cmp_df, 'pl': pl_df, 'filled': n_filled,
+                                'pl_bytes': pl_to_excel(pl_df), 'cmp_bytes': comparison_to_excel(cmp_df),
+                                'pl_name': f"PL_{tag}_{ts}.xlsx", 'cmp_name': f"Final_Summary_{tag}_{ts}.xlsx",
+                                'ver': ver_df,
+                                'ver_bytes': alloc_verify_to_excel(ver_df, cmp_df) if ver_df is not None else None,
+                                'ver_name': f"Allocation_Verify_{tag}_{ts}.xlsx",
+                            })
+                        zip_bytes = None
+                        if results:
+                            import zipfile
+                            zb = io.BytesIO()
+                            with zipfile.ZipFile(zb, 'w', zipfile.ZIP_DEFLATED) as zf:
+                                for r_ in results:
+                                    folder = re.sub(r'[^A-Za-z0-9_-]+', '_', r_['lid'])
+                                    zf.writestr(f"{folder}/{r_['pl_name']}", r_['pl_bytes'])
+                                    zf.writestr(f"{folder}/{r_['cmp_name']}", r_['cmp_bytes'])
+                                    if r_['ver_bytes']:
+                                        zf.writestr(f"{folder}/{r_['ver_name']}", r_['ver_bytes'])
+                            zip_bytes = zb.getvalue()
+                        st.session_state['pl_result'] = {'items': results, 'no_rows': no_rows,
+                                                         'zip': zip_bytes, 'zip_name': f"Packing_Lists_{ts}.zip"}
+
+            res_all = st.session_state.get('pl_result')
+            if res_all and 'items' in res_all:
                 st.divider()
-                cmp_df = res['cmp']
-                n_mis = int((cmp_df['Status'] == 'MISMATCH').sum()) if not cmp_df.empty else 0
-                r1, r2, r3, r4 = st.columns(4)
-                r1.metric("PL lines (cartons)", len(res['pl']))
-                r2.metric("UPCs compared", len(cmp_df))
-                r3.metric("Mismatches", n_mis)
-                r4.metric("Composition auto-filled", res['filled'])
-                if n_mis:
-                    st.error(f"⚠️ Customer Qty සහ Inventory Qty ගැලපෙන්නේ නැති UPC **{n_mis}** ක් තියෙනවා.")
-                else:
-                    st.success("✅ සියලු UPCs MATCHED.")
+                if res_all['no_rows']:
+                    st.warning("⚠️ Data නැති Load IDs (skip කළා): " + ", ".join(res_all['no_rows']))
+                items = res_all['items']
+                if items:
+                    # ── සියලු Load IDs overview ──
+                    ov = []
+                    for r_ in items:
+                        _v = r_['ver']
+                        ov.append({
+                            'Load ID': r_['lid'], 'Cartons': len(r_['pl']),
+                            'QTY': _int_if_whole(pd.to_numeric(r_['pl']['QTY'], errors='coerce').sum()),
+                            'UPCs': len(r_['cmp']),
+                            'Mismatches': int((r_['cmp']['Status'] == 'MISMATCH').sum()) if not r_['cmp'].empty else 0,
+                            'Allocation Issues': '' if _v is None else int((~_v['Status'].isin(['MATCHED', 'ALLOCATED'])).sum()),
+                            'Requirement': '❌ SO not in Req' if r_['req_fallback'] else '✅ Matched',
+                        })
+                    st.markdown(f"**📦 Load IDs {len(items)} කට Packing Lists වෙන වෙනම හැදුණා**")
+                    st.dataframe(pd.DataFrame(ov).astype(str), use_container_width=True, hide_index=True)
+                    if res_all.get('zip'):
+                        st.download_button(f"⬇️ Download All ({len(items)} Load IDs · ZIP)", data=res_all['zip'],
+                                           file_name=res_all['zip_name'], mime="application/zip",
+                                           use_container_width=True, type="primary", key="pl_zip_dl")
 
-                def _hl_mis(row):
-                    return (['background-color: #FF0000; color: #FFFFFF'] if row['Status'] == 'MISMATCH'
-                            else ['']) * len(row)
-                st.markdown("**Comparison Summary**")
-                try:
-                    st.dataframe(cmp_df.astype(str).style.apply(_hl_mis, axis=1),
-                                 use_container_width=True, hide_index=True)
-                except Exception:
-                    st.dataframe(cmp_df.astype(str), use_container_width=True, hide_index=True)
-                st.markdown("**Packing List**")
-                st.dataframe(res['pl'].rename(columns={'UOM.1': 'UOM '}).astype(str),
-                             use_container_width=True, hide_index=True)
-                d1, d2 = st.columns(2)
-                d1.download_button("⬇️ Download Packing List (PL.xlsx format)", data=res['pl_bytes'],
-                                   file_name=res['pl_name'], mime="application/vnd.ms-excel",
-                                   use_container_width=True, type="primary")
-                d2.download_button("⬇️ Download Comparison Summary", data=res['cmp_bytes'],
-                                   file_name=res['cmp_name'], mime="application/vnd.ms-excel",
-                                   use_container_width=True)
-                st.info("👉 PL එකේ **Item**, cartons (NO OF CTNs / merge), **Dimensions** සහ **Volume** "
-                        "fill කරලා, ඊළඟට **📑 2. REF Sheet** tab එකට upload කරන්න.")
+                    def _hl_mis(row):
+                        return (['background-color: #FF0000; color: #FFFFFF'] if row['Status'] == 'MISMATCH'
+                                else ['']) * len(row)
+
+                    def _hl_ver(row):
+                        return (['background-color: #FFC7CE'] if row['Status'] not in ('MATCHED', 'ALLOCATED')
+                                else ['']) * len(row)
+
+                    for ti, (tab_, res) in enumerate(zip(st.tabs([r_['lid'] for r_ in items]), items)):
+                        with tab_:
+                            if res['req_fallback']:
+                                st.warning(f"⚠️ **{res['lid']}** එකේ SO Number එක Customer Requirement එකේ නෑ — "
+                                           "Order Ref. pick report එකෙන් ගත්තා; Customer / SO Cust Order Number හිස්. "
+                                           "Comparison එකේ Cus Qty = 0.")
+                            cmp_df = res['cmp']
+                            n_mis = int((cmp_df['Status'] == 'MISMATCH').sum()) if not cmp_df.empty else 0
+                            r1, r2, r3, r4 = st.columns(4)
+                            r1.metric("PL lines (cartons)", len(res['pl']))
+                            r2.metric("UPCs compared", len(cmp_df))
+                            r3.metric("Mismatches", n_mis)
+                            r4.metric("Composition auto-filled", res['filled'])
+                            if n_mis:
+                                st.error(f"⚠️ Customer Qty සහ Pick/Inventory Qty ගැලපෙන්නේ නැති UPC **{n_mis}** ක් තියෙනවා.")
+                            else:
+                                st.success("✅ සියලු UPCs MATCHED.")
+                            st.markdown("**Comparison Summary**")
+                            try:
+                                st.dataframe(cmp_df.astype(str).style.apply(_hl_mis, axis=1),
+                                             use_container_width=True, hide_index=True)
+                            except Exception:
+                                st.dataframe(cmp_df.astype(str), use_container_width=True, hide_index=True)
+                            ver = res.get('ver')
+                            if ver is not None:
+                                _qcol = 'Pick Report Qty' if 'Pick Report Qty' in ver.columns else 'System Pick Qty'
+                                st.markdown(f"**🔐 Allocation Verify — License Plate (Quantity ÷ 1000) vs "
+                                            f"{_qcol.replace(' Qty', '')}**")
+                                _bad = ver[~ver['Status'].isin(['MATCHED', 'ALLOCATED'])]
+                                a1, a2, a3, a4 = st.columns(4)
+                                a1.metric("Allocated pallets (LP)", int((ver['Allocated Qty (LP/1000)'] != '').sum()))
+                                a2.metric("Allocated Qty", f"{pd.to_numeric(ver['Allocated Qty (LP/1000)'], errors='coerce').sum():,.0f}")
+                                a3.metric(_qcol, f"{pd.to_numeric(ver[_qcol], errors='coerce').sum():,.0f}")
+                                a4.metric("Issues", len(_bad))
+                                if len(_bad):
+                                    st.error("⚠️ Allocation එකේ ගැටලු: " + ", ".join(
+                                        f"{k} **{v}**" for k, v in _bad['Status'].value_counts().items()))
+                                else:
+                                    st.success("✅ Körber allocation එක pick report එක්ක ගැලපෙනවා.")
+                                try:
+                                    st.dataframe(ver.astype(str).style.apply(_hl_ver, axis=1),
+                                                 use_container_width=True, hide_index=True)
+                                except Exception:
+                                    st.dataframe(ver.astype(str), use_container_width=True, hide_index=True)
+                            st.markdown("**Packing List**")
+                            st.dataframe(res['pl'].rename(columns={'UOM.1': 'UOM '}).astype(str),
+                                         use_container_width=True, hide_index=True)
+                            d1, d2, d3 = st.columns(3)
+                            d1.download_button("⬇️ Packing List (PL.xlsx format)", data=res['pl_bytes'],
+                                               file_name=res['pl_name'], mime="application/vnd.ms-excel",
+                                               use_container_width=True, type="primary", key=f"pl_dl_{ti}")
+                            d2.download_button("⬇️ Comparison Summary", data=res['cmp_bytes'],
+                                               file_name=res['cmp_name'], mime="application/vnd.ms-excel",
+                                               use_container_width=True, key=f"cmp_dl_{ti}")
+                            if res.get('ver_bytes'):
+                                d3.download_button("⬇️ Allocation Verify", data=res['ver_bytes'],
+                                                   file_name=res['ver_name'], mime="application/vnd.ms-excel",
+                                                   use_container_width=True, key=f"ver_dl_{ti}")
+                    st.info("👉 PL එකේ **Item**, cartons (NO OF CTNs / merge), **Dimensions** සහ **Volume** "
+                            "fill කරලා, ඊළඟට **📑 2. REF Sheet** tab එකට upload කරන්න.")
 
         # ───────────────────────────── 2. REF ──────────────────────────────────
         with ref_tab:
