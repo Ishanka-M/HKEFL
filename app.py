@@ -1348,6 +1348,492 @@ def process_picking(inv_df, req_df, batch_id, inv_original=None,
     return pick_df, pd.DataFrame(partial_rows), pd.DataFrame(summary)
 
 
+# ══════════════════════════════════════════════════════════════════════════════
+# 📦 PACKING LIST + REF  (HKEFLPL Master.xlsm + HKREF Master.xlsm macros → Python)
+#   HKEFLPL : FormatInventoryFile → SelectionSheet (slicers) → FilterAndSaveInventory
+#             → RenameAndCompareFiles → GeneratePLReport → ProcessInventoryAndPL
+#   HKREF   : ProcessExcelFiles → CopyDataWithMapping → VlookupAndFormatData
+# ══════════════════════════════════════════════════════════════════════════════
+PL_HEADERS = ['CTN No', 'NO OF CTNs', 'UOM', 'Ref No.', 'Item', 'SL OR NON SL', 'Order Ref.',
+              'Composition', 'SO Cust Order Number', 'Customer', 'SKU BARCODE', 'Prod Code',
+              'SO & PO', 'Season', 'Article No', 'Description', 'SIZE', 'QTY', 'UOM',
+              'Net WT in Kgs', 'GROSS WT in Kgs', 'Item Id', 'Vendor Name']
+PL_COL_WIDTHS = [6.9, 10.9, 4.9, 17.8, 4.5, 12.1, 9.0, 37.6, 19.4, 24.3, 12.9, 9.2,
+                 7.5, 6.7, 25.8, 10.2, 4.2, 4.1, 4.9, 11.6, 14.5, 42.1, 26.9]
+
+REF_HEADERS = ['NO OF CTNs', 'Ref No.', 'Item', 'SL OR NON SL', 'Composition', 'Prod Code',
+               'Client SO Line', 'Customer Reference No.', 'QTY', 'Net WT in Kgs',
+               'GROSS WT in Kgs', 'Dimensions (cm)', None, None, 'Volume ']
+REF_COL_WIDTHS = [7.9, 16.0, 16.1, 9.1, 98.1, 7.2, 9.2, 15.5, 8.6, 8.6, 10.8, 6.0, 6.0, 6.0, 7.0]
+REF_HDR_FILL, REF_DATA_FILL, REF_TOTAL_FILL = '#404040', '#F6C6AD', '#46B1E1'
+
+# Load ID තිබිය හැකි inventory columns (macro: Column C = "Cust Po Number")
+PL_LOAD_COLS = ['Cust Po Number', 'Customer Po Number', 'Load Id', 'Order Number', 'Store Order Number']
+
+
+def _blank(v) -> bool:
+    return sv(v) == ''
+
+
+def _num(v, default=None):
+    if _blank(v):
+        return default
+    try:
+        return float(str(v).replace(',', '').strip())
+    except (ValueError, TypeError):
+        return default
+
+
+def _int_if_whole(v):
+    """657001360581.0 → 657001360581 ; '8173' → 8173 ; text එලෙසම."""
+    f = _num(v)
+    if f is None:
+        return None if _blank(v) else v
+    return int(f) if f == int(f) else f
+
+
+def _key(v) -> str:
+    """Lookup key — '2017200286', 2017200286, 2017200286.0 සියල්ල එකම key."""
+    s = sv(v).strip()
+    try:
+        f = float(s)
+        if f == int(f) and 'e' not in s.lower():
+            return str(int(f))
+    except (ValueError, TypeError):
+        pass
+    return s.upper()
+
+
+def read_sheet_with_header(file, must_have, max_scan=20, inventory=False):
+    """Header row එක auto-detect කර DataFrame එක ගනී (macro: 'Rows(1).Delete' / 'Rows(1:7).Delete').
+    must_have = header row එකේ තිබිය යුතු column නම් (case/space ignore)."""
+    file.seek(0)
+    name = file.name.lower()
+    if name.endswith('.csv'):
+        raw = pd.read_csv(file, header=None, dtype=object, keep_default_na=False)
+    else:
+        raw = pd.read_excel(file, header=None, dtype=object, keep_default_na=False)
+    file.seek(0)
+    need = {_norm_col_key(m) for m in must_have}
+    hdr_idx = None
+    for i in range(min(max_scan, len(raw))):
+        row_keys = {_norm_col_key(v) for v in raw.iloc[i].tolist() if not _blank(v)}
+        if need.issubset(row_keys):
+            hdr_idx = i
+            break
+    if hdr_idx is None:
+        return None
+    cols, seen = [], {}
+    for v in raw.iloc[hdr_idx].tolist():
+        c = sv(v).strip() or f"_col{len(cols)}"
+        if c in seen:
+            seen[c] += 1
+            c = f"{c}.{seen[c]}"
+        else:
+            seen[c] = 0
+        cols.append(c)
+    df = raw.iloc[hdr_idx + 1:].copy()
+    df.columns = cols
+    df = df[~df.apply(lambda r: all(_blank(x) for x in r), axis=1)].reset_index(drop=True)
+    return df
+
+
+def _col(df, name):
+    """Header name එකෙන් column එක (case/space/punctuation ignore)."""
+    k = _norm_col_key(name)
+    for c in df.columns:
+        if _norm_col_key(c) == k:
+            return c
+    return None
+
+
+def extract_load_ids(inv_df) -> list:
+    """Inventory එකේ Cust Po Number වගේ columns වලින් Load IDs (SO-....) ලැයිස්තුව."""
+    found = []
+    for c in PL_LOAD_COLS:
+        col = _col(inv_df, c)
+        if not col:
+            continue
+        for v in inv_df[col].dropna().map(sv).str.strip().unique():
+            if not v:
+                continue
+            m = re.search(r'(SO-.+)$', v, flags=re.IGNORECASE)
+            lid = m.group(1) if m else v
+            if lid not in found:
+                found.append(lid)
+    return sorted(found)
+
+
+def _load_match_mask(inv_df, load_ids):
+    """Macro: AutoFilter Criteria '*<LoadID>*'. 🐛 FIX: 'SO-23359-1' එක 'SO-23359-11' එකටත්
+    match වුනා — දැන් ID එකේ දෙපැත්තේ අකුරක්/ඉලක්කමක් තිබුනොත් match නොවේ."""
+    mask = pd.Series(False, index=inv_df.index)
+    pats = [re.compile(r'(?<![A-Za-z0-9])' + re.escape(l.strip()) + r'(?![A-Za-z0-9])', re.IGNORECASE)
+            for l in load_ids if l.strip()]
+    if not pats:
+        return mask
+    for c in PL_LOAD_COLS:
+        col = _col(inv_df, c)
+        if not col:
+            continue
+        vals = inv_df[col].map(sv)
+        mask |= vals.map(lambda s: any(p.search(s) for p in pats))
+    return mask
+
+
+def build_comparison(req_f, inv_f):
+    """Module4 RenameAndCompareFiles — UPC අනුව Cus Qty vs Inv Qty."""
+    inv_up, cus_up = _col(inv_f, 'Supplier'), 'Product UPC'
+    inv_q = _col(inv_f, 'Actual Qty')
+    cus = {}
+    for _, r in req_f.iterrows():
+        k = _key(r[cus_up])
+        cus[k] = cus.get(k, 0) + (_num(r['PICK QTY'], 0) or 0)
+    inv = {}
+    if inv_up and inv_q:
+        for _, r in inv_f.iterrows():
+            k = _key(r[inv_up])
+            inv[k] = inv.get(k, 0) + (_num(r[inv_q], 0) or 0)
+    rows = []
+    # macro එක inventory keys විතරයි බැලුවේ — Customer ඉල්ලලා inventory එකේ නැති UPC ත් දැන් පෙන්වයි
+    for k in list(inv.keys()) + [k for k in cus if k not in inv]:
+        c, i = cus.get(k, 0), inv.get(k, 0)
+        rows.append({'ID': _int_if_whole(k), 'Cus Qty': _int_if_whole(c), 'Inv Qty': _int_if_whole(i),
+                     'Status': 'MATCHED' if abs(c - i) < 1e-9 else 'MISMATCH'})
+    return pd.DataFrame(rows, columns=['ID', 'Cus Qty', 'Inv Qty', 'Status'])
+
+
+def build_packing_list(inv_full, inv_f, req_f, sl_value):
+    """Module5 GeneratePLReport + Module6 ProcessInventoryAndPL (blank fill)."""
+    g = lambda name: _col(inv_f, name)
+    c_pal, c_desc, c_sup, c_lot = g('Pallet'), g('Supplier Desc'), g('Supplier'), g('Lot Number')
+    c_plant, c_style, c_color, c_size = g('Plant'), g('Style'), g('Color'), g('Size')
+    c_qty, c_net, c_gross = g('Actual Qty'), g('Current Net Weight'), g('Current Gross Weight')
+    c_itemid, c_vendor = g('Item Id'), g('Vendor Name')
+
+    # Requirement info — UPC අනුව (macro එක 2 වෙනි row එක විතරයි ගත්තේ; එකම SO නම් ප්‍රතිඵලය සමානයි)
+    first = req_f.iloc[0] if not req_f.empty else pd.Series(dtype=object)
+    by_upc = {}
+    for _, r in req_f.iterrows():
+        by_upc.setdefault(_key(r['Product UPC']), r)
+
+    def _v(row, col):
+        return row[col] if col and col in row.index else None
+
+    def _wt(v):
+        f = _num(v)
+        return None if f is None else round(f, 3)
+
+    rows = []
+    for n, (_, it) in enumerate(inv_f.iterrows(), start=1):
+        upc = _v(it, c_sup)
+        rq = by_upc.get(_key(upc), first)
+        plant = sv(_v(it, c_plant))
+        so_po, season = (plant.split('~', 1) + [''])[:2] if '~' in plant else (plant, '')
+        rows.append({
+            'CTN No': n, 'NO OF CTNs': 1, 'UOM': 'CTN',
+            'Ref No.': sv(_v(it, c_pal)),
+            'Item': None,
+            'SL OR NON SL': sl_value,
+            'Order Ref.': _int_if_whole(rq.get('SO Number')) if len(rq) else None,
+            'Composition': sv(_v(it, c_desc)) or None,
+            'SO Cust Order Number': sv(rq.get('SO Cust Order Number', '')) or None if len(rq) else None,
+            'Customer': sv(rq.get('Cust Name', '')) or None if len(rq) else None,
+            'SKU BARCODE': _int_if_whole(upc),
+            'Prod Code': sv(_v(it, c_lot)) or None,
+            'SO & PO': _int_if_whole(so_po) if so_po else None,
+            'Season': season or None,
+            'Article No': sv(_v(it, c_style)) or None,
+            'Description': sv(_v(it, c_color)) or None,
+            'SIZE': sv(_v(it, c_size)) or None,
+            'QTY': _int_if_whole(_v(it, c_qty)),
+            'UOM.1': 'PCS',
+            'Net WT in Kgs': _wt(_v(it, c_net)),
+            'GROSS WT in Kgs': _wt(_v(it, c_gross)),
+            'Item Id': sv(_v(it, c_itemid)) or None,
+            'Vendor Name': sv(_v(it, c_vendor)) or None,
+        })
+    pl = pd.DataFrame(rows)
+
+    # ── Module6: Composition හිස් lines → full inventory එකේ (Supplier Desc ඇති) pallet එකෙන් fill ──
+    #    Ref No එක ඇතුලේ Pallet එක තිබේ නම් match (TS10312501-3 ⊂ TS10312501-3-J7894).
+    #    🐛 FIX: macro එක 'Net WT in Kgs' inventory එකේ හෙව්වා (නෑ) — weights fill වුනේ නෑ.
+    #    දැන් Current Net/Gross Weight ගනී. පළමු match එක නොව දිගම (වඩාත් නිවැරදි) pallet එක.
+    filled = 0
+    f_pal, f_desc = _col(inv_full, 'Pallet'), _col(inv_full, 'Supplier Desc')
+    if not pl.empty and f_pal and f_desc:
+        src = inv_full[inv_full[f_desc].map(lambda v: not _blank(v))]
+        f_net, f_gross, f_vend = (_col(inv_full, 'Current Net Weight'),
+                                  _col(inv_full, 'Current Gross Weight'), _col(inv_full, 'Vendor Name'))
+        pal_map = {}
+        for _, r in src.iterrows():
+            pal_map.setdefault(_key(r[f_pal]), r)
+        pal_keys = sorted(pal_map.keys(), key=len, reverse=True)
+        for i in pl.index[pl['Composition'].map(_blank)]:
+            ref = _key(pl.at[i, 'Ref No.'])
+            hit = pal_map.get(ref) or next((pal_map[k] for k in pal_keys if k and k in ref), None)
+            if hit is None:
+                continue
+            pl.at[i, 'Composition'] = sv(hit[f_desc])
+            if f_net and pl.at[i, 'Net WT in Kgs'] is None:
+                pl.at[i, 'Net WT in Kgs'] = _wt(hit[f_net])
+            if f_gross and pl.at[i, 'GROSS WT in Kgs'] is None:
+                pl.at[i, 'GROSS WT in Kgs'] = _wt(hit[f_gross])
+            if f_vend and _blank(pl.at[i, 'Vendor Name']):
+                pl.at[i, 'Vendor Name'] = sv(hit[f_vend])
+            filled += 1
+    return pl, filled
+
+
+def pl_to_excel(pl: pd.DataFrame) -> bytes:
+    """PL.xlsx format — Sheet1, header row 1, plain (macro output එකේ විදිහටම)."""
+    out = io.BytesIO()
+    wb = __import__('xlsxwriter').Workbook(out, {'in_memory': True, 'nan_inf_to_errors': True})
+    wb.formats[0].set_font_name('Aptos Narrow')
+    ws = wb.add_worksheet('Sheet1')
+    num0 = wb.add_format({'num_format': '0', 'font_name': 'Aptos Narrow'})
+    for ci, (h, w) in enumerate(zip(PL_HEADERS, PL_COL_WIDTHS)):
+        ws.write_string(0, ci, h)
+        ws.set_column(ci, ci, w)
+    keys = PL_HEADERS[:18] + ['UOM.1'] + PL_HEADERS[19:]
+    for ri, rec in enumerate(pl.to_dict('records'), start=1):
+        for ci, k in enumerate(keys):
+            v = rec.get(k)
+            if v is None or _blank(v):
+                continue
+            if k == 'SKU BARCODE' and isinstance(v, (int, float)):
+                ws.write_number(ri, ci, v, num0)
+            elif isinstance(v, (int, float)):
+                ws.write_number(ri, ci, v)
+            else:
+                ws.write_string(ri, ci, str(v))
+    wb.close()
+    return out.getvalue()
+
+
+def comparison_to_excel(cmp_df: pd.DataFrame) -> bytes:
+    """Final_Summary_*.xlsx format — Comparison_Summary sheet, MISMATCH = රතු/සුදු."""
+    out = io.BytesIO()
+    wb = __import__('xlsxwriter').Workbook(out, {'in_memory': True})
+    wb.formats[0].set_font_name('Aptos Narrow')
+    ws = wb.add_worksheet('Comparison_Summary')
+    bold = wb.add_format({'bold': True, 'font_name': 'Aptos Narrow'})
+    red = wb.add_format({'bg_color': '#FF0000', 'font_color': '#FFFFFF', 'font_name': 'Aptos Narrow'})
+    red0 = wb.add_format({'bg_color': '#FF0000', 'font_color': '#FFFFFF', 'num_format': '0', 'font_name': 'Aptos Narrow'})
+    num0 = wb.add_format({'num_format': '0', 'font_name': 'Aptos Narrow'})
+    for ci, h in enumerate(['ID', 'Cus Qty', 'Inv Qty', 'Status']):
+        ws.write_string(0, ci, h, bold)
+    for ri, r in enumerate(cmp_df.to_dict('records'), start=1):
+        mis = r['Status'] == 'MISMATCH'
+        idv = r['ID']
+        if isinstance(idv, (int, float)):
+            ws.write_number(ri, 0, idv, red0 if mis else num0)
+        else:
+            ws.write_string(ri, 0, sv(idv), red if mis else None)
+        ws.write_number(ri, 1, float(r['Cus Qty'] or 0), red if mis else None)
+        ws.write_number(ri, 2, float(r['Inv Qty'] or 0), red if mis else None)
+        ws.write_string(ri, 3, r['Status'], red if mis else None)
+    ws.set_column(0, 0, 14); ws.set_column(1, 2, 8); ws.set_column(3, 3, 11)
+    wb.close()
+    return out.getvalue()
+
+
+# ── HKREF ─────────────────────────────────────────────────────────────────────
+def read_pl_sheet(file):
+    """PL-Sheet (user edit කළ Packing List) කියවයි. Macro එක Rows 1-7 delete කළා — දැන්
+    'Ref No.' header row එක auto-detect කරයි. Returns dict: cells grid, merges, col map."""
+    import openpyxl
+    file.seek(0)
+    wb = openpyxl.load_workbook(io.BytesIO(file.read()), data_only=True)
+    file.seek(0)
+    ws = wb.worksheets[0]
+    hdr = None
+    for r in range(1, min(ws.max_row, 30) + 1):
+        keys = {_norm_col_key(ws.cell(r, c).value) for c in range(1, ws.max_column + 1)
+                if not _blank(ws.cell(r, c).value)}
+        if 'refno' in keys and ('qty' in keys or 'noofctns' in keys):
+            hdr = r
+            break
+    if hdr is None:
+        return None
+    colmap = {}
+    for c in range(1, ws.max_column + 1):
+        k = _norm_col_key(ws.cell(hdr, c).value)
+        if k and k not in colmap:
+            colmap[k] = c
+    ref_c = colmap['refno']
+    data_rows = [r for r in range(hdr + 1, ws.max_row + 1) if not _blank(ws.cell(r, ref_c).value)
+                 and _norm_col_key(ws.cell(r, ref_c).value) != 'refno']
+    if not data_rows:
+        return {'rows': [], 'ws': ws, 'colmap': colmap, 'first': hdr + 1, 'last': hdr}
+    first, last = data_rows[0], data_rows[-1]
+    return {'ws': ws, 'colmap': colmap, 'first': first, 'last': last,
+            'merges': [m for m in ws.merged_cells.ranges if m.min_row >= first and m.max_row <= last]}
+
+
+def read_outbound_lookup(file):
+    """Outbound_Staged_Licence_Plate — Hu Id → (Client So Line, Customer Ref Number)."""
+    df = read_sheet_with_header(file, ['Hu Id'])
+    if df is None:
+        return None, 0
+    hu, csl, crn = _col(df, 'Hu Id'), _col(df, 'Client So Line'), _col(df, 'Customer Ref Number')
+    lk = {}
+    for _, r in df.iterrows():
+        k = _key(r[hu])
+        if k and k not in lk:
+            lk[k] = (sv(r[csl]) if csl else '', sv(r[crn]) if crn else '')
+    return lk, len(df)
+
+
+def db_ref_lookup():
+    """Fallback: system DB (master_pick_data + master_partial_data) — Pallet / Gen Pallet ID →
+    (Client So Line, Customer Ref Number)."""
+    lk = {}
+    try:
+        mp = DBManager.read_table("master_pick_data")
+        if not mp.empty and 'Pallet' in mp.columns:
+            for _, r in mp.iterrows():
+                k = _key(r['Pallet'])
+                if k and k not in lk:
+                    lk[k] = (sv(r.get('Client So Line', '')), sv(r.get('Customer Ref Number', '')))
+        pp = DBManager.read_table("master_partial_data")
+        if not pp.empty and 'Gen Pallet ID' in pp.columns:
+            for _, r in pp.iterrows():
+                g, p = _key(r['Gen Pallet ID']), _key(r.get('Pallet', ''))
+                if g and g not in lk and p in lk:
+                    lk[g] = lk[p]
+    except Exception:
+        pass
+    return lk
+
+
+def build_ref(pl_info, outbound_lk, db_lk=None):
+    """Module2 CopyDataWithMapping + Module3 Vlookup. Header නම් අනුව map කරයි
+    (macro: B→A, D→B, E→C, F→D, H→E, L→F, R→I, T→J, U→K, V→L, W→M, X→N, Y→O)."""
+    ws, cm = pl_info['ws'], pl_info['colmap']
+    first, last = pl_info['first'], pl_info['last']
+    dim_c = cm.get('dimensionscm')
+    src = {  # REF col index (0-based) → PL-Sheet col (1-based)
+        0: cm.get('noofctns'), 1: cm.get('refno'), 2: cm.get('item'), 3: cm.get('slornonsl'),
+        4: cm.get('composition'), 5: cm.get('prodcode'), 8: cm.get('qty'),
+        9: cm.get('netwtinkgs'), 10: cm.get('grosswtinkgs'),
+        11: dim_c, 12: dim_c + 1 if dim_c else None, 13: dim_c + 2 if dim_c else None,
+        14: cm.get('volume'),
+    }
+    grid, stats = [], {'outbound': 0, 'db': 0, 'missing': []}
+    for r in range(first, last + 1):
+        row = [None] * 15
+        for dc, sc in src.items():
+            if sc and dc != 14:
+                v = ws.cell(r, sc).value
+                row[dc] = None if _blank(v) else v
+        # Ref No → number (Module3: "Convert Ref No. Column to Number")
+        ref = row[1]
+        if isinstance(ref, str) and re.fullmatch(r'\d+', ref.strip()):
+            row[1] = int(ref.strip())
+        elif isinstance(ref, float) and ref == int(ref):
+            row[1] = int(ref)
+        k = _key(ref)
+        hit = outbound_lk.get(k) if outbound_lk else None
+        if hit:
+            stats['outbound'] += 1
+        elif db_lk is not None and k:
+            hit = db_lk.get(k)
+            if hit is None and '-' in k:            # 2008900059-J4859 → 2008900059
+                parts = k.split('-')
+                for n in range(len(parts) - 1, 0, -1):
+                    hit = db_lk.get('-'.join(parts[:n]))
+                    if hit:
+                        break
+            if hit:
+                stats['db'] += 1
+        if hit:
+            row[6], row[7] = (hit[0] or None), (hit[1] or None)
+        elif k:
+            stats['missing'].append(sv(ref))
+        # Volume = L*M*N/1000000 (source එකේ volume/dims තියෙන rows වලට)
+        has_vol = src[14] and not _blank(ws.cell(r, src[14]).value)
+        if has_vol or any(row[c] is not None for c in (11, 12, 13)):
+            row[14] = '__VOL__'
+        grid.append(row)
+    # Merges — mapped single-column merges පමණක් (macro: PasteSpecial xlPasteAll)
+    inv_src = {}
+    for dc, sc in src.items():
+        if sc:
+            inv_src.setdefault(sc, dc)
+    merges = []
+    for m in pl_info.get('merges', []):
+        if m.min_col == m.max_col and m.min_col in inv_src:
+            merges.append((m.min_row - first, m.max_row - first, inv_src[m.min_col]))
+    return grid, merges, stats
+
+
+def ref_to_excel(grid, merges) -> bytes:
+    """REF.xlsx format — rows 1-2 header (merged), data row 3 සිට, අන්තිමට SUM total row."""
+    out = io.BytesIO()
+    wb = __import__('xlsxwriter').Workbook(out, {'in_memory': True})
+    wb.formats[0].set_font_name('Aptos Narrow')
+    ws = wb.add_worksheet('Sheet1')
+    base = {'font_name': 'Aptos Narrow', 'font_size': 8, 'align': 'center', 'valign': 'vcenter', 'border': 1}
+    hdr = wb.add_format({**base, 'bold': True, 'bg_color': REF_HDR_FILL, 'font_color': '#FFFFFF'})
+    dat = wb.add_format({**base, 'bg_color': REF_DATA_FILL})
+    tot = wb.add_format({**base, 'bg_color': REF_TOTAL_FILL})
+    for ci, w in enumerate(REF_COL_WIDTHS):
+        ws.set_column(ci, ci, w)
+    ws.set_row(0, 17.5)
+    for ci, h in enumerate(REF_HEADERS):
+        if ci in (11, 12, 13):
+            continue
+        ws.merge_range(0, ci, 1, ci, h, hdr)
+    ws.merge_range(0, 11, 0, 13, 'Dimensions (cm)', hdr)
+    for ci, h in zip((11, 12, 13), ('L', 'W', 'H')):
+        ws.write_string(1, ci, h, hdr)
+
+    def _val(ri, ci):
+        v = grid[ri][ci]
+        if v == '__VOL__':
+            r = ri + 3
+            return f'=L{r}*M{r}*N{r}/1000000'
+        return v
+
+    def _write(r, c, v, fmt):
+        if v is None:
+            ws.write_blank(r, c, None, fmt)
+        elif isinstance(v, str) and v.startswith('='):
+            ws.write_formula(r, c, v, fmt)
+        elif isinstance(v, (int, float)) and not isinstance(v, bool):
+            ws.write_number(r, c, v, fmt)
+        else:
+            ws.write_string(r, c, str(v), fmt)
+
+    covered = set()
+    for r0, r1, c in merges:
+        if r1 > r0:
+            v = _val(r0, c)
+            ws.merge_range(r0 + 2, c, r1 + 2, c, None, dat)
+            _write(r0 + 2, c, v, dat)
+            covered.update((r, c) for r in range(r0, r1 + 1))
+    for ri, row in enumerate(grid):
+        for ci in range(15):
+            if (ri, ci) not in covered:
+                _write(ri + 2, ci, _val(ri, ci), dat)
+    last = len(grid) + 2                       # 1-based last data row
+    tr = len(grid) + 2                         # 0-based total row
+    totals = {0: f'=SUM(A3:A{last})', 8: f'=SUM(I3:I{last})', 9: f'=SUM(J3:J{last})',
+              10: f'=SUM(K3:K{last})', 14: f'=SUM(O3:O{last})'}
+    for ci in range(15):
+        if ci in totals:
+            ws.write_formula(tr, ci, totals[ci], tot)
+        elif ci in (11, 12, 13):
+            ws.write_blank(tr, ci, None, tot)
+        else:
+            ws.write_string(tr, ci, '', tot)
+    ws.freeze_panes(2, 0)
+    ws.set_zoom(106)
+    wb.close()
+    return out.getvalue()
+
+
 # ── 4. App UI & Navigation ─────────────────────────────────────────────────────
 
 if app_header():
@@ -1363,7 +1849,8 @@ if app_header():
     """, unsafe_allow_html=True)
 
     menu = ["📊 Dashboard & Tracking", "🚀 Picking Operations", "📋 Inventory Details Report",
-            "🔄 Revert/Delete Picks", "🩹 Damage Items", "🏷️ Vendor Maintain", "⚙️ Admin Settings"]
+            "🧾 Packing List & REF", "🔄 Revert/Delete Picks", "🩹 Damage Items", "🏷️ Vendor Maintain",
+            "⚙️ Admin Settings"]
 
     choice = st.sidebar.radio("Navigation Menu", menu)
 
@@ -3062,6 +3549,189 @@ if app_header():
     # ==========================================================================
     # TAB 5: DAMAGE ITEMS
     # ==========================================================================
+    # ==========================================================================
+    # TAB: PACKING LIST & REF  (HKEFLPL + HKREF macros)
+    # ==========================================================================
+    elif choice == "🧾 Packing List & REF":
+        st.title("🧾 Packing List & REF")
+        st.caption("HKEFLPL සහ HKREF macros වල process එක. Macro run කරන්න, folders/files හදන්න, "
+                   "Trash clean කරන්න ඕනේ නෑ — upload → Generate → download.")
+        pl_tab, ref_tab = st.tabs(["📦 1. Packing List (PL)", "📑 2. REF Sheet"])
+
+        # ───────────────────────── 1. PACKING LIST ─────────────────────────────
+        with pl_tab:
+            u1, u2 = st.columns(2)
+            pl_inv_file = u1.file_uploader("Inventory Report (Körber export)", type=['xlsx', 'csv'],
+                                           key="pl_inv_up")
+            pl_req_file = u2.file_uploader("Customer Requirement (CustR / Req)", type=['xlsx', 'csv'],
+                                           key="pl_req_up")
+
+            if pl_inv_file and pl_req_file:
+                pl_inv = read_sheet_with_header(pl_inv_file, ['Pallet', 'Actual Qty'])
+                pl_req_raw = read_sheet_with_header(pl_req_file, ['Product UPC'])
+                if pl_inv is None:
+                    st.error("❌ Inventory file එකේ 'Pallet' / 'Actual Qty' header row එක හම්බුනේ නෑ.")
+                    st.stop()
+                if pl_req_raw is None:
+                    st.error("❌ Customer Requirement file එකේ 'Product UPC' header row එක හම්බුනේ නෑ.")
+                    st.stop()
+                _rm, _fd, _ms = resolve_req_columns(pl_req_raw)
+                pl_req = pl_req_raw.rename(columns=_rm)
+                _ms = [m for m in _ms if m in ('Product UPC', 'PICK QTY', 'SO Number')]
+                if _ms:
+                    st.error("❌ Requirement file එකේ නැති columns: **"
+                             + ", ".join(REQ_COLUMN_ALIASES[m][0] for m in _ms) + "**")
+                    st.stop()
+                for c in ('Country Name', 'Cust Name', 'SO Cust Order Number'):
+                    if c not in pl_req.columns:
+                        pl_req[c] = ''
+                pl_req['SO Number'] = pl_req['SO Number'].map(sv).str.replace(r'\.0+$', '', regex=True)
+                pl_req = pl_req[pl_req['Product UPC'].map(lambda v: not _blank(v))].reset_index(drop=True)
+
+                # ── Load IDs (Module3 InputBox වෙනුවට) ──
+                st.markdown("##### 1️⃣ Load ID(s) තෝරන්න")
+                lid_opts = extract_load_ids(pl_inv)
+                lc1, lc2 = st.columns([2, 1])
+                sel_lids = lc1.multiselect("Inventory එකේ ඇති Load IDs", lid_opts, key="pl_lids",
+                                           help="Cust Po Number / Customer Po Number / Load Id columns වලින්")
+                extra = lc2.text_input("හෝ type කරන්න (comma වලින් වෙන් කර)", key="pl_lids_txt",
+                                       placeholder="SO-23359-11, SO-23359-12")
+                load_ids = list(dict.fromkeys(sel_lids + [x.strip() for x in extra.split(',') if x.strip()]))
+
+                # ── Requirement filter (Module2 SelectionSheet slicers වෙනුවට) ──
+                st.markdown("##### 2️⃣ Customer Requirement filter (Slicer)")
+                so_opts = sorted(pl_req['SO Number'].map(sv).unique())
+                so_default = [s for s in so_opts if s and any(
+                    re.search(r'(?<![A-Za-z0-9])' + re.escape(s) + r'(?![A-Za-z0-9])', l) for l in load_ids)]
+                fc1, fc2, fc3 = st.columns([2, 2, 1])
+                sel_so = fc1.multiselect("SO Number", so_opts, default=so_default,
+                                         key=f"pl_so_{'|'.join(load_ids)}")
+                ctry_opts = sorted(pl_req['Country Name'].map(sv).unique())
+                sel_ctry = fc2.multiselect("Country Name", ctry_opts, default=ctry_opts, key="pl_ctry")
+                sl_value = fc3.selectbox("SL OR NON SL", ["SL", "NON SL"], key="pl_sl")
+
+                req_f = pl_req[pl_req['SO Number'].map(sv).isin(sel_so)
+                               & pl_req['Country Name'].map(sv).isin(sel_ctry)].reset_index(drop=True)
+                inv_mask = _load_match_mask(pl_inv, load_ids)
+                inv_f = pl_inv[inv_mask].reset_index(drop=True)
+
+                m1, m2, m3, m4 = st.columns(4)
+                m1.metric("Load IDs", len(load_ids))
+                m2.metric("Inventory pallets (filtered)", len(inv_f))
+                m3.metric("Requirement lines (filtered)", len(req_f))
+                m4.metric("Req Qty", f"{pd.to_numeric(req_f['PICK QTY'].map(sv).str.replace(',', ''), errors='coerce').sum():,.0f}")
+
+                with st.expander("🔎 Filtered requirement preview", expanded=False):
+                    st.dataframe(req_f.astype(str), use_container_width=True, hide_index=True)
+
+                if st.button("⚙️ Generate Packing List", type="primary", use_container_width=True,
+                             disabled=not load_ids or req_f.empty):
+                    if inv_f.empty:
+                        st.error("❌ තෝරපු Load ID(s) වලට ගැලපෙන inventory rows නෑ.")
+                    else:
+                        cmp_df = build_comparison(req_f, inv_f)
+                        pl_df, n_filled = build_packing_list(pl_inv, inv_f, req_f, sl_value)
+                        tag = re.sub(r'[^A-Za-z0-9_-]+', '_', '_'.join(load_ids))[:60]
+                        ts = datetime.now().strftime('%Y%m%d_%H%M')
+                        st.session_state['pl_result'] = {
+                            'cmp': cmp_df, 'pl': pl_df, 'filled': n_filled,
+                            'pl_bytes': pl_to_excel(pl_df), 'cmp_bytes': comparison_to_excel(cmp_df),
+                            'pl_name': f"PL_{tag}_{ts}.xlsx", 'cmp_name': f"Final_Summary_{ts}.xlsx",
+                        }
+
+            res = st.session_state.get('pl_result')
+            if res:
+                st.divider()
+                cmp_df = res['cmp']
+                n_mis = int((cmp_df['Status'] == 'MISMATCH').sum()) if not cmp_df.empty else 0
+                r1, r2, r3, r4 = st.columns(4)
+                r1.metric("PL lines (cartons)", len(res['pl']))
+                r2.metric("UPCs compared", len(cmp_df))
+                r3.metric("Mismatches", n_mis)
+                r4.metric("Composition auto-filled", res['filled'])
+                if n_mis:
+                    st.error(f"⚠️ Customer Qty සහ Inventory Qty ගැලපෙන්නේ නැති UPC **{n_mis}** ක් තියෙනවා.")
+                else:
+                    st.success("✅ සියලු UPCs MATCHED.")
+
+                def _hl_mis(row):
+                    return (['background-color: #FF0000; color: #FFFFFF'] if row['Status'] == 'MISMATCH'
+                            else ['']) * len(row)
+                st.markdown("**Comparison Summary**")
+                try:
+                    st.dataframe(cmp_df.astype(str).style.apply(_hl_mis, axis=1),
+                                 use_container_width=True, hide_index=True)
+                except Exception:
+                    st.dataframe(cmp_df.astype(str), use_container_width=True, hide_index=True)
+                st.markdown("**Packing List**")
+                st.dataframe(res['pl'].rename(columns={'UOM.1': 'UOM '}).astype(str),
+                             use_container_width=True, hide_index=True)
+                d1, d2 = st.columns(2)
+                d1.download_button("⬇️ Download Packing List (PL.xlsx format)", data=res['pl_bytes'],
+                                   file_name=res['pl_name'], mime="application/vnd.ms-excel",
+                                   use_container_width=True, type="primary")
+                d2.download_button("⬇️ Download Comparison Summary", data=res['cmp_bytes'],
+                                   file_name=res['cmp_name'], mime="application/vnd.ms-excel",
+                                   use_container_width=True)
+                st.info("👉 PL එකේ **Item**, cartons (NO OF CTNs / merge), **Dimensions** සහ **Volume** "
+                        "fill කරලා, ඊළඟට **📑 2. REF Sheet** tab එකට upload කරන්න.")
+
+        # ───────────────────────────── 2. REF ──────────────────────────────────
+        with ref_tab:
+            v1, v2 = st.columns(2)
+            ref_pl_file = v1.file_uploader("PL-Sheet (fill කළ Packing List)", type=['xlsx'], key="ref_pl_up")
+            ref_ob_file = v2.file_uploader("Outbound Staged Licence Plate (optional)", type=['xlsx', 'csv'],
+                                           key="ref_ob_up")
+            use_db = st.checkbox("Outbound file එකේ නැති Ref No සඳහා system DB (pick / partial data) එකෙන් "
+                                 "Client SO Line + Customer Reference No. fill කරන්න", value=True, key="ref_use_db")
+
+            if ref_pl_file and st.button("⚙️ Generate REF", type="primary", use_container_width=True):
+                pl_info = read_pl_sheet(ref_pl_file)
+                if pl_info is None:
+                    st.error("❌ PL-Sheet එකේ 'Ref No.' header row එක හම්බුනේ නෑ.")
+                elif pl_info['last'] < pl_info['first']:
+                    st.error("❌ PL-Sheet එකේ data rows නෑ.")
+                else:
+                    ob_lk, ob_n = ({}, 0)
+                    if ref_ob_file:
+                        ob_lk, ob_n = read_outbound_lookup(ref_ob_file)
+                        if ob_lk is None:
+                            st.error("❌ Outbound file එකේ 'Hu Id' column එක හම්බුනේ නෑ.")
+                            st.stop()
+                    db_lk = db_ref_lookup() if use_db else None
+                    grid, merges, stats = build_ref(pl_info, ob_lk, db_lk)
+                    st.session_state['ref_result'] = {
+                        'grid': grid, 'stats': stats, 'bytes': ref_to_excel(grid, merges),
+                        'src_rows': pl_info['last'] - pl_info['first'] + 1,
+                        'name': f"REF-{datetime.now().strftime('%m-%d')}.xlsx",
+                    }
+
+            rres = st.session_state.get('ref_result')
+            if rres:
+                st.divider()
+                stt = rres['stats']
+                x1, x2, x3, x4 = st.columns(4)
+                x1.metric("Rows copied", len(rres['grid']))
+                x2.metric("From Outbound", stt['outbound'])
+                x3.metric("From System DB", stt['db'])
+                x4.metric("Not found", len(stt['missing']))
+                # Module2 validation — copied rows == source rows
+                if len(rres['grid']) == rres['src_rows']:
+                    st.success(f"✅ Row counts verified — {rres['src_rows']} rows (PL-Sheet → REF).")
+                else:
+                    st.error(f"⚠️ Row count mismatch: REF {len(rres['grid'])} / PL-Sheet {rres['src_rows']}.")
+                if stt['missing']:
+                    st.warning("Client SO Line / Customer Reference No. හම්බුනේ නැති Ref No: "
+                               + ", ".join(stt['missing'][:30]) + (" ..." if len(stt['missing']) > 30 else ""))
+                prev = pd.DataFrame(
+                    [[('(Volume)' if v == '__VOL__' else v) for v in r] for r in rres['grid']],
+                    columns=['NO OF CTNs', 'Ref No.', 'Item', 'SL OR NON SL', 'Composition', 'Prod Code',
+                             'Client SO Line', 'Customer Reference No.', 'QTY', 'Net WT in Kgs',
+                             'GROSS WT in Kgs', 'L', 'W', 'H', 'Volume'])
+                st.dataframe(prev.astype(str).replace('None', ''), use_container_width=True, hide_index=True)
+                st.download_button("⬇️ Download REF", data=rres['bytes'], file_name=rres['name'],
+                                   mime="application/vnd.ms-excel", use_container_width=True, type="primary")
+
     elif choice == "🩹 Damage Items":
         st.title("🩹 Damage Items Management")
         st.info("Damage items Pallet/Actual Qty/Remark සහිතව upload කරන්න. මෙම Pallets pick operations වලින් automatically exclude වේ.")
