@@ -5,6 +5,7 @@ from datetime import datetime
 import io
 import time
 import re
+from xlsxwriter.utility import xl_col_to_name
 
 # --- 1. System Config ---
 st.set_page_config(page_title="Advanced WMS Picking System", layout="wide", page_icon="📦")
@@ -895,7 +896,132 @@ def reconcile_inventory(inv_df):
     return inv_df
 
 
-def process_picking(inv_df, req_df, batch_id, inv_original=None):
+# ══════════════════════════════════════════════════════════════════════════════
+# Customer Requirement format — අලුත් (Req.xlsx) සහ පරණ format දෙකම support කරයි.
+#   අලුත් format columns:
+#     Product UPC | Prod Code | Prod Name | Clr Name | SKU Size | Cust Code |
+#     Cust Name | SO Cust Order Number | Country Name | SO SKU Linked Qty | Shipent Mode
+#   ඇතුලේ logic එක පරණ canonical නම් වලින්ම වැඩ කරයි (SO Number, PICK QTY ...).
+# ══════════════════════════════════════════════════════════════════════════════
+REQ_TEMPLATE_COLS = ['Product UPC', 'Prod Code', 'Prod Name', 'Clr Name', 'SKU Size',
+                     'Cust Code', 'Cust Name', 'SO Cust Order Number', 'Country Name',
+                     'SO SKU Linked Qty', 'Shipent Mode']
+
+# canonical (logic එක use කරන නම) → file එකේ තිබිය හැකි නම් (පළමුව ගැලපෙන එක ගනී)
+REQ_COLUMN_ALIASES = {
+    'SO Number':            ['SO Cust Order Number', 'SO Number', 'Cust Order Number',
+                             'SO No', 'Sales Order'],
+    'Country Name':         ['Country Name', 'Country', 'Destination Country'],
+    'SHIP MODE: (SEA/AIR)': ['Shipent Mode', 'Shipment Mode', 'SHIP MODE: (SEA/AIR)',
+                             'Ship Mode', 'Shipping Mode'],
+    'Product UPC':          ['Product UPC', 'UPC', 'Barcode'],
+    'PICK QTY':             ['SO SKU Linked Qty', 'PICK QTY', 'Pick Quantity', 'Order Qty', 'Qty'],
+}
+# Logic එකට අවශ්‍ය නැති, නමුත් Summary / Excel එකේ පෙන්වන info columns
+REQ_INFO_COLS = ['Prod Code', 'Prod Name', 'Clr Name', 'SKU Size', 'Cust Code', 'Cust Name']
+
+
+def _norm_col_key(name) -> str:
+    """'SHIP MODE: (SEA/AIR)' → 'shipmodeseaair' — case/space/punctuation ignore."""
+    return re.sub(r'[^a-z0-9]', '', str(name).lower())
+
+
+def resolve_req_columns(df: pd.DataFrame):
+    """File එකේ columns → canonical නම්. Returns (rename_map, found_map, missing_list)."""
+    norm_to_actual = {}
+    for c in df.columns:
+        norm_to_actual.setdefault(_norm_col_key(c), c)
+    rename_map, found, missing = {}, {}, []
+    for canon, aliases in REQ_COLUMN_ALIASES.items():
+        hit = next((norm_to_actual[_norm_col_key(a)] for a in aliases
+                    if _norm_col_key(a) in norm_to_actual), None)
+        if hit is None:
+            missing.append(canon)
+        else:
+            found[canon] = hit
+            if hit != canon:
+                rename_map[hit] = canon
+    for info in REQ_INFO_COLS:
+        hit = norm_to_actual.get(_norm_col_key(info))
+        if hit is not None and hit != info:
+            rename_map[hit] = info
+    return rename_map, found, missing
+
+
+def build_req_template() -> bytes:
+    """අලුත් Customer Requirement format එකේ හිස් template එක (+ example row)."""
+    ex = pd.DataFrame([{
+        'Product UPC': '657001381999', 'Prod Code': 'HAT53298', 'Prod Name': 'Example Hat',
+        'Clr Name': 'Natural/White', 'SKU Size': 'OS', 'Cust Code': 'TRN2',
+        'Cust Name': 'HK Colombo > Main HK', 'SO Cust Order Number': 'SS27 RTL CMB',
+        'Country Name': 'Australia', 'SO SKU Linked Qty': 10, 'Shipent Mode': 'PBC',
+    }], columns=REQ_TEMPLATE_COLS)
+    out = io.BytesIO()
+    with pd.ExcelWriter(out, engine='xlsxwriter') as w:
+        ex.to_excel(w, sheet_name='Sheet1', index=False)
+        ws = w.sheets['Sheet1']
+        hdr = w.book.add_format({'bold': True, 'bg_color': '#1A1A1A', 'font_color': '#FFFFFF', 'border': 1})
+        txt = w.book.add_format({'num_format': '@'})
+        for ci, c in enumerate(REQ_TEMPLATE_COLS):
+            ws.write(0, ci, c, hdr)
+            ws.set_column(ci, ci, 22, txt if c == 'Product UPC' else None)
+        ws.write_string(1, 0, '657001381999')
+        ws.freeze_panes(1, 0)
+    return out.getvalue()
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# FIFO Date parsing — Körber export එකේ "16/09/2026" සහ "22/11/2023 15:10:26"
+# දෙවර්ගයම (day-first) එනවා. 01/01/1900 = හිස් date (WMS default) ලෙස සලකයි.
+# Parse නොවන / හිස් dates FIFO order එකේ අන්තිමට යයි.
+# ══════════════════════════════════════════════════════════════════════════════
+PICK_STRATEGIES = {
+    'FIFO': '📅 FIFO — පරණම Fifo Date එක මුලින් (Recommended)',
+    'LEGACY': '📦 Largest Qty First — පරණ ක්‍රමය (Fifo Date නොසලකයි)',
+}
+FIFO_TIE_BREAKERS = {
+    'qty_desc': 'Actual Qty වැඩිම pallet එක මුලින් (පරණ ක්‍රමය)',
+    'qty_asc':  'Actual Qty අඩුම pallet එක මුලින් (කැබලි pallets ඉක්මනින් හිස් වේ)',
+    'location': 'Location Id අනුව (A→Z, picker walk path)',
+    'pallet':   'Pallet අංකය අනුව (A→Z)',
+}
+
+
+SUMMARY_EXTRA_COLS = REQ_INFO_COLS + ['FIFO Dates Picked']
+
+
+def parse_fifo_dates(series: pd.Series) -> pd.Series:
+    if series is None:
+        return pd.Series(dtype='datetime64[ns]')
+    s = series.copy()
+    out = pd.Series(pd.NaT, index=s.index, dtype='datetime64[ns]')
+    # 1) already datetime objects (Excel date cells)
+    is_dt = s.map(lambda v: isinstance(v, (datetime, pd.Timestamp)))
+    if is_dt.any():
+        out[is_dt] = pd.to_datetime(s[is_dt], errors='coerce')
+    rest = ~is_dt
+    if rest.any():
+        txt = s[rest].map(sv).str.strip()
+        parsed = pd.Series(pd.NaT, index=txt.index, dtype='datetime64[ns]')
+        for fmt in ('%d/%m/%Y %H:%M:%S', '%d/%m/%Y %H:%M', '%d/%m/%Y',
+                    '%Y-%m-%d %H:%M:%S', '%Y-%m-%d', '%d-%m-%Y', '%d.%m.%Y'):
+            todo = parsed.isna() & (txt != '')
+            if not todo.any():
+                break
+            parsed[todo] = pd.to_datetime(txt[todo], format=fmt, errors='coerce')
+        # 2) Excel serial numbers (e.g. 46281)
+        todo = parsed.isna() & txt.str.fullmatch(r'\d{5}(\.\d+)?')
+        if todo.any():
+            parsed[todo] = pd.to_datetime(pd.to_numeric(txt[todo]), unit='D', origin='1899-12-30',
+                                          errors='coerce')
+        out[rest] = parsed
+    # 01/01/1900 වගේ placeholder dates → හිස්
+    out[out.dt.year <= 1900] = pd.NaT
+    return out
+
+
+def process_picking(inv_df, req_df, batch_id, inv_original=None,
+                    pick_strategy='FIFO', tie_breaker='qty_desc', fifo_use_time=False):
     pick_rows, partial_rows, summary = [], [], []
 
     inv_df = inv_df.copy()
@@ -913,6 +1039,36 @@ def process_picking(inv_df, req_df, batch_id, inv_original=None):
     actual_qty_col = next((inv_col_map[k] for k in inv_col_map if k == 'actual qty'), 'Actual Qty')
     temp_inv[actual_qty_col] = pd.to_numeric(temp_inv[actual_qty_col], errors='coerce').fillna(0)
     temp_inv = temp_inv[temp_inv[actual_qty_col] > 0].reset_index(drop=True)
+
+    # ── FIFO: Fifo Date parse කර helper columns (report එකට යන්නේ නෑ) ──
+    fifo_col     = inv_col_map.get('fifo date')
+    location_col = inv_col_map.get('location id')
+    temp_inv['__fifo_dt'] = (parse_fifo_dates(temp_inv[fifo_col]) if fifo_col and fifo_col in temp_inv.columns
+                             else pd.Series(pd.NaT, index=temp_inv.index, dtype='datetime64[ns]'))
+    if not fifo_use_time:
+        # Date only — එකම දවසේ pallets tie-breaker option එකෙන් order වේ
+        temp_inv['__fifo_dt'] = temp_inv['__fifo_dt'].dt.normalize()
+    temp_inv['__row_order'] = range(len(temp_inv))
+
+    def _order_stock(stock_df):
+        """Pick order — FIFO (පරණම Fifo Date මුලින්) + tie-breaker, නැත්නම් පරණ ක්‍රමය."""
+        if stock_df.empty:
+            return stock_df
+        if pick_strategy != 'FIFO':
+            return stock_df.sort_values(by=actual_qty_col, ascending=False)
+        keys, asc = ['__fifo_dt'], [True]
+        if tie_breaker == 'qty_asc':
+            keys.append(actual_qty_col); asc.append(True)
+        elif tie_breaker == 'location' and location_col and location_col in stock_df.columns:
+            stock_df = stock_df.assign(__loc=stock_df[location_col].map(sv))
+            keys.append('__loc'); asc.append(True)
+        elif tie_breaker == 'pallet':
+            stock_df = stock_df.assign(__pal=stock_df[pallet_col].map(sv))
+            keys.append('__pal'); asc.append(True)
+        else:  # qty_desc
+            keys.append(actual_qty_col); asc.append(False)
+        keys.append('__row_order'); asc.append(True)
+        return stock_df.sort_values(by=keys, ascending=asc, na_position='last', kind='mergesort')
 
     orig_qty_map = {}
     if inv_original is not None:
@@ -1038,11 +1194,13 @@ def process_picking(inv_df, req_df, batch_id, inv_original=None):
                 stock = temp_inv[
                     (temp_inv[supplier_col].astype(str).str.strip() == upc) &
                     (temp_inv[actual_qty_col] > 0)
-                ].sort_values(by=actual_qty_col, ascending=False)
+                ]
+                stock = _order_stock(stock)
             else:
                 stock = pd.DataFrame()
 
             picked_qty = 0
+            fifo_used  = []
 
             for idx, item in stock.iterrows():
                 if needed <= 0:
@@ -1153,6 +1311,10 @@ def process_picking(inv_df, req_df, batch_id, inv_original=None):
                     temp_inv.at[idx, actual_qty_col] -= take
                     needed     -= take
                     picked_qty += take
+                    _fd = item.get('__fifo_dt')
+                    _fd = _fd.strftime('%d/%m/%Y') if pd.notna(_fd) else 'No Date'
+                    if _fd not in fifo_used:
+                        fifo_used.append(_fd)
 
             variance = requested_qty - picked_qty
             summary.append({
@@ -1163,7 +1325,10 @@ def process_picking(inv_df, req_df, batch_id, inv_original=None):
                 # 🐛 FIX: float subtraction එකෙන් 1e-13 වගේ ඉතුරුවක් එන්න පුළුවන් —
                 # `variance == 0` කියන exact check එකෙන් fully picked line එකක්
                 # වැරදියට "Shortage" ලෙස පෙන්නුවා.
-                'Status': 'Fully Picked' if abs(variance) < 1e-9 else 'Shortage'
+                'Status': 'Fully Picked' if abs(variance) < 1e-9 else 'Shortage',
+                # ── Display/Excel පමණයි (DB එකට save වෙන්නේ නෑ — SUMMARY_EXTRA_COLS) ──
+                **{c: sv(req.get(c, '')) for c in REQ_INFO_COLS},
+                'FIFO Dates Picked': ', '.join(fifo_used),
             })
 
     PICK_REPORT_COLS = MASTER_PICK_HEADERS + ['Gen Pallet ID']
@@ -1201,47 +1366,145 @@ if app_header():
     # ==========================================================================
     if choice == "🚀 Picking Operations":
         st.title("📦 Inventory Picking Automation")
+        st.caption("Inventory Report + Customer Requirement upload කරන්න → Options තෝරන්න → Generate. "
+                   "Stock pick වෙන්නේ **Fifo Date** අනුව (පරණම stock එක මුලින්).")
+
+        # ── ⚙️ Picking Options ─────────────────────────────────────────────────
+        with st.expander("⚙️ Picking Options", expanded=False):
+            oc1, oc2 = st.columns(2)
+            pick_strategy = oc1.radio(
+                "Pick Strategy", list(PICK_STRATEGIES.keys()),
+                format_func=lambda k: PICK_STRATEGIES[k], key="opt_pick_strategy")
+            tie_breaker = oc2.selectbox(
+                "එකම Fifo Date එකක pallets කිහිපයක් ඇත්නම්",
+                list(FIFO_TIE_BREAKERS.keys()),
+                format_func=lambda k: FIFO_TIE_BREAKERS[k], key="opt_tie_breaker",
+                disabled=(pick_strategy != 'FIFO'))
+            fifo_use_time = oc1.checkbox(
+                "Fifo Date එකේ වෙලාවත් (time) සලකන්න", value=False, key="opt_fifo_time",
+                disabled=(pick_strategy != 'FIFO'),
+                help="Off: දවස පමණක් — එකම දවසේ pallets tie-breaker අනුව. "
+                     "On: '22/11/2023 14:43:07' වගේ වෙලාවත් අනුව පරණම එක මුලින්.")
+            oc3, oc4 = st.columns(2)
+            default_ship_mode = oc3.text_input(
+                "Default Ship Mode (Shipent Mode column එක නැත්නම් / හිස් නම්)",
+                value="", placeholder="e.g. PBC / SEA / AIR", key="opt_default_ship").strip().upper()
+            lid_space_mode = oc4.selectbox(
+                "Load ID එකේ SO Number spaces",
+                ["keep", "dash", "remove"],
+                format_func=lambda k: {"keep": "එලෙසම තබන්න (SO-SS27 RTL CMB-PBC-001)",
+                                       "dash": "'-' කරන්න (SO-SS27-RTL-CMB-PBC-001)",
+                                       "remove": "ඉවත් කරන්න (SO-SS27RTLCMB-PBC-001)"}[k],
+                key="opt_lid_space")
+            add_req_sheet = st.checkbox("Excel report එකට Load ID සහිත Requirement sheet එකක් එකතු කරන්න",
+                                        value=True, key="opt_req_sheet")
+
+        tc1, tc2 = st.columns([3, 1])
+        tc1.markdown("**Customer Requirement format:** " + " | ".join(f"`{c}`" for c in REQ_TEMPLATE_COLS))
+        tc2.download_button("⬇️ Requirement Template", data=build_req_template(),
+                            file_name="Customer_Requirement_Template.xlsx",
+                            mime="application/vnd.ms-excel", use_container_width=True)
+
         col1, col2 = st.columns(2)
         inv_file = col1.file_uploader("1. Upload Inventory Report", type=['csv', 'xlsx'])
         req_file = col2.file_uploader("2. Upload Customer Requirement", type=['csv', 'xlsx'])
 
+        def _read_upload(f, inventory=False):
+            f.seek(0)
+            if f.name.lower().endswith('.csv'):
+                df = (pd.read_csv(f, keep_default_na=False, na_values=['']) if inventory
+                      else pd.read_csv(f, dtype={'Product UPC': str}))
+            else:
+                df = (pd.read_excel(f, keep_default_na=False, na_values=['']) if inventory
+                      else pd.read_excel(f))
+            f.seek(0)
+            return df
+
+        # ── 👀 Upload Preview (process කරන්න කලින්) ───────────────────────────
+        if inv_file or req_file:
+            pv1, pv2 = st.columns(2)
+            if inv_file:
+                try:
+                    _inv_pv = _read_upload(inv_file, inventory=True)
+                    _ipm = {str(c).strip().lower(): c for c in _inv_pv.columns}
+                    _q = pd.to_numeric(_inv_pv[_ipm['actual qty']], errors='coerce').fillna(0) \
+                        if 'actual qty' in _ipm else pd.Series(dtype=float)
+                    _fd = parse_fifo_dates(_inv_pv[_ipm['fifo date']]) if 'fifo date' in _ipm else pd.Series(dtype='datetime64[ns]')
+                    with pv1.container(border=True):
+                        st.markdown("**📦 Inventory**")
+                        a, b, c = st.columns(3)
+                        a.metric("Pallets", f"{len(_inv_pv):,}")
+                        b.metric("Total Qty", f"{_q.sum():,.0f}")
+                        c.metric("UPCs", f"{_inv_pv[_ipm['supplier']].nunique():,}" if 'supplier' in _ipm else "—")
+                        if 'fifo date' not in _ipm:
+                            st.warning("⚠️ Inventory එකේ **Fifo Date** column එක නෑ — FIFO වෙනුවට Qty order එකෙන් pick වේ.")
+                        elif _fd.notna().any():
+                            st.caption(f"📅 Fifo Date: **{_fd.min():%d/%m/%Y}** → **{_fd.max():%d/%m/%Y}**"
+                                       + (f" · Date නැති pallets {int(_fd.isna().sum())} (අන්තිමට pick වේ)" if _fd.isna().any() else ""))
+                except Exception as e:
+                    pv1.error(f"Inventory file කියවන්න බෑ: {e}")
+            if req_file:
+                try:
+                    _req_pv = _read_upload(req_file)
+                    _rmap, _found, _miss = resolve_req_columns(_req_pv)
+                    _rp = _req_pv.rename(columns=_rmap)
+                    with pv2.container(border=True):
+                        st.markdown("**🧾 Customer Requirement**")
+                        a, b, c = st.columns(3)
+                        a.metric("Lines", f"{len(_rp.dropna(how='all')):,}")
+                        a_qty = pd.to_numeric(_rp['PICK QTY'].astype(str).str.replace(',', ''), errors='coerce').sum() \
+                            if 'PICK QTY' in _rp.columns else 0
+                        b.metric("Total Qty", f"{a_qty:,.0f}")
+                        c.metric("SO Numbers", f"{_rp['SO Number'].nunique():,}" if 'SO Number' in _rp.columns else "—")
+                        st.caption("Column mapping: " + " · ".join(
+                            f"{v} → **{k}**" for k, v in _found.items()))
+                        if _miss:
+                            _miss_show = [m for m in _miss if not (m == 'SHIP MODE: (SEA/AIR)' and default_ship_mode)]
+                            if _miss_show:
+                                st.error("❌ නැති columns: " + ", ".join(
+                                    f"**{REQ_COLUMN_ALIASES[m][0]}**" for m in _miss_show))
+                    with st.expander("🔎 Requirement preview", expanded=False):
+                        st.dataframe(_req_pv.astype(str), use_container_width=True, hide_index=True)
+                except Exception as e:
+                    pv2.error(f"Requirement file කියවන්න බෑ: {e}")
+
         if inv_file and req_file:
-            if st.button("Generate Picks & Process", use_container_width=True, type="primary"):
+            if st.button("🚀 Generate Picks & Process", use_container_width=True, type="primary"):
                 with st.spinner("🔄 Processing Data & Saving to Supabase..."):
 
-                    inv = pd.read_csv(inv_file, keep_default_na=False, na_values=['']) if inv_file.name.endswith('.csv') else pd.read_excel(inv_file, keep_default_na=False, na_values=[''])
-                    req = pd.read_csv(req_file) if req_file.name.endswith('.csv') else pd.read_excel(req_file)
+                    inv = _read_upload(inv_file, inventory=True)
+                    req = _read_upload(req_file)
+                    req.columns = [str(c).strip() for c in req.columns]
 
                     inv_cols_lower = [str(c).strip().lower() for c in inv.columns]
-                    req_cols_lower = [str(c).strip().lower() for c in req.columns]
 
-                    REQ_REQUIRED = ['so number', 'country name', 'ship mode: (sea/air)', 'product upc', 'pick qty']
                     INV_REQUIRED = ['pallet', 'actual qty']
 
-                    missing_req = [c for c in REQ_REQUIRED if c not in req_cols_lower]
+                    req_rename, _req_found, missing_req = resolve_req_columns(req)
+                    _, _inv_as_req, _ = resolve_req_columns(inv)
                     missing_inv = [c for c in INV_REQUIRED if c not in inv_cols_lower]
 
+                    # ── Ship Mode column එක නැත්නම් Default Ship Mode option එක use කරයි ──
+                    if 'SHIP MODE: (SEA/AIR)' in missing_req and default_ship_mode:
+                        missing_req.remove('SHIP MODE: (SEA/AIR)')
+                        req['SHIP MODE: (SEA/AIR)'] = default_ship_mode
+
+                    req_cols_lower = [str(c).strip().lower() for c in req.columns]
                     req_has_inv_cols = 'pallet' in req_cols_lower and 'actual qty' in req_cols_lower
-                    inv_has_req_cols = 'so number' in inv_cols_lower and 'pick qty' in inv_cols_lower
+                    inv_has_req_cols = 'SO Number' in _inv_as_req and 'PICK QTY' in _inv_as_req
 
                     if req_has_inv_cols and inv_has_req_cols:
                         st.error("⚠️ Files swapped! Inventory file සහ Customer Requirement file correct slots හි upload කරන්න.")
                         st.stop()
                     if missing_req:
-                        st.error(f"❌ Customer Requirement file හි required columns නොමැත: **{', '.join(missing_req)}**")
+                        st.error("❌ Customer Requirement file හි required columns නොමැත: **"
+                                 + ", ".join(REQ_COLUMN_ALIASES[m][0] for m in missing_req) + "**")
                         st.stop()
                     if missing_inv:
                         st.error(f"❌ Inventory file හි required columns නොමැත: **{', '.join(missing_inv)}**")
                         st.stop()
 
-                    req_col_map = {str(c).strip().lower(): str(c).strip() for c in req.columns}
-                    req = req.rename(columns={
-                        req_col_map.get('so number', 'SO Number'):                 'SO Number',
-                        req_col_map.get('country name', 'Country Name'):           'Country Name',
-                        req_col_map.get('ship mode: (sea/air)', 'SHIP MODE: (SEA/AIR)'): 'SHIP MODE: (SEA/AIR)',
-                        req_col_map.get('product upc', 'Product UPC'):             'Product UPC',
-                        req_col_map.get('pick qty', 'PICK QTY'):                   'PICK QTY',
-                    })
+                    req = req.rename(columns=req_rename)
 
                     # ── Drop blank/incomplete trailing rows (e.g. Excel rows with only
                     # whitespace in SO Number / SHIP MODE but no Product UPC / PICK QTY).
@@ -1250,6 +1513,9 @@ if app_header():
                     # causing an IndexError later in process_picking(). ──
                     req = req.replace(r'^\s*$', pd.NA, regex=True)
                     req = req.dropna(subset=['Product UPC', 'PICK QTY', 'SO Number'], how='any').reset_index(drop=True)
+                    # ── Shipent Mode cell එක හිස් නම් Default Ship Mode option එක දමයි ──
+                    if default_ship_mode:
+                        req['SHIP MODE: (SEA/AIR)'] = req['SHIP MODE: (SEA/AIR)'].fillna(default_ship_mode)
 
                     # ── 🐛 FIX: PICK QTY එකේ number එකක් නොවන අගයක් ("1,200", "N/A")
                     # තිබුනොත් process_picking() එකේ float() එකෙන් ValueError එකක්
@@ -1305,6 +1571,14 @@ if app_header():
                     if not hist_df.empty and 'Generated Load ID' in hist_df.columns:
                         existing_load_ids = set(hist_df['Generated Load ID'].astype(str).tolist())
 
+                    def _lid_so(v):
+                        # Option: Load ID එකේ SO Number spaces (SO Number field එක වෙනස් නොවේ)
+                        if lid_space_mode == 'dash':
+                            return re.sub(r'\s+', '-', v)
+                        if lid_space_mode == 'remove':
+                            return re.sub(r'\s+', '', v)
+                        return v
+
                     for group, data in req.groupby('Group'):
                         so_num    = data['SO Number'].iloc[0]
                         ship_mode_val = str(data['SHIP MODE: (SEA/AIR)'].iloc[0]).strip().upper()
@@ -1316,7 +1590,7 @@ if app_header():
                         count = base_count
                         while True:
                             count += 1
-                            candidate_lid = f"SO-{so_num}-{ship_prefix}-{count:03d}"
+                            candidate_lid = f"SO-{_lid_so(so_num)}-{ship_prefix}-{count:03d}"
                             if candidate_lid not in existing_load_ids:
                                 break
                         so_counts[so_ship_key] = count
@@ -1342,13 +1616,15 @@ if app_header():
                     inv_original = inv.copy()
                     inv = reconcile_inventory(inv)
 
-                    pick_df, part_df, summ_df = process_picking(inv, req, batch_id, inv_original=inv_original)
+                    pick_df, part_df, summ_df = process_picking(inv, req, batch_id, inv_original=inv_original,
+                                                               pick_strategy=pick_strategy,
+                                                               tie_breaker=tie_breaker,
+                                                               fifo_use_time=fifo_use_time)
 
                     # ── Cannot-Pick Diagnostic ──────────────────────────────────
                     cannot_pick_rows = []
                     try:
-                        inv_file.seek(0)
-                        inv_orig = pd.read_csv(inv_file, keep_default_na=False, na_values=['']) if inv_file.name.endswith('.csv') else pd.read_excel(inv_file, keep_default_na=False, na_values=[''])
+                        inv_orig = _read_upload(inv_file, inventory=True)
                         inv_orig.columns = [str(c).strip() for c in inv_orig.columns]
                         inv_orig_col  = {str(c).strip().lower(): str(c).strip() for c in inv_orig.columns}
                         orig_pallet_col = inv_orig_col.get('pallet', 'Pallet')
@@ -1450,7 +1726,8 @@ if app_header():
                         new_load_ids = set(summ_df['Load ID'].astype(str).tolist())
                         DBManager.delete_where("summary_data", "Load ID", list(new_load_ids))
                     if not summ_df.empty:
-                        if not DBManager.insert_rows("summary_data", summ_df.astype(object).where(pd.notnull(summ_df), None).to_dict('records')):
+                        summ_db = summ_df.drop(columns=[c for c in SUMMARY_EXTRA_COLS if c in summ_df.columns])
+                        if not DBManager.insert_rows("summary_data", summ_db.astype(object).where(pd.notnull(summ_db), None).to_dict('records')):
                             save_failed.append("summary_data")
 
                     # ── Build Excel output ──────────────────────────────────────
@@ -1535,10 +1812,45 @@ if app_header():
 
                         if not summ_df.empty:
                             summ_df.to_excel(writer, sheet_name='Variance_Summary', index=False)
+                            ws_sum = writer.sheets['Variance_Summary']
+                            _hdr3 = wb.add_format({'bold': True, 'bg_color': '#1A1A1A', 'font_color': '#FFFFFF', 'border': 1})
+                            _short = wb.add_format({'bg_color': '#FFE0E0'})
+                            for ci, col_name in enumerate(summ_df.columns):
+                                ws_sum.write(0, ci, col_name, _hdr3)
+                                ws_sum.set_column(ci, ci, 24 if col_name in ('Prod Name', 'Cust Name', 'FIFO Dates Picked') else 16)
+                            _st_ci = list(summ_df.columns).index('Status')
+                            ws_sum.conditional_format(1, 0, len(summ_df), len(summ_df.columns) - 1, {
+                                'type': 'formula',
+                                'criteria': f'=${xl_col_to_name(_st_ci)}2="Shortage"',
+                                'format': _short})
+                            ws_sum.freeze_panes(1, 0)
+
+                        if add_req_sheet and not req.empty:
+                            _req_out = req.drop(columns=['Group'], errors='ignore').rename(
+                                columns={k: v for k, v in _req_found.items()}).copy()
+                            _req_out.to_excel(writer, sheet_name='Requirement_LoadID', index=False)
+                            ws_req = writer.sheets['Requirement_LoadID']
+                            _hdr4 = wb.add_format({'bold': True, 'bg_color': '#1A6B3C', 'font_color': '#FFFFFF', 'border': 1})
+                            for ci, col_name in enumerate(_req_out.columns):
+                                ws_req.write(0, ci, col_name, _hdr4)
+                                ws_req.set_column(ci, ci, 20)
+                            _upc_name = _req_found.get('Product UPC', 'Product UPC')
+                            _upc_ci = list(_req_out.columns).index(_upc_name)
+                            for ri, v in enumerate(_req_out[_upc_name].tolist(), start=1):
+                                try:
+                                    f_v = float(v)
+                                    ws_req.write_string(ri, _upc_ci, str(int(f_v)) if f_v == int(f_v) else str(v))
+                                except (ValueError, TypeError):
+                                    ws_req.write_string(ri, _upc_ci, sv(v))
+                            ws_req.freeze_panes(1, 0)
 
                     st.session_state['processed_excel']  = output.getvalue()
                     st.session_state['summary_df']        = summ_df
                     st.session_state['batch_id']          = batch_id
+                    st.session_state['pick_strategy_used'] = (
+                        f"{PICK_STRATEGIES[pick_strategy]}"
+                        + (f" · {'Date + Time' if fifo_use_time else 'Date only'}"
+                           f" · Tie-breaker: {FIFO_TIE_BREAKERS[tie_breaker]}" if pick_strategy == 'FIFO' else ""))
                     st.session_state['show_verification'] = True
                     st.session_state['cannot_pick_rows']  = cannot_pick_rows
                     if save_failed:
@@ -1552,8 +1864,39 @@ if app_header():
         if st.session_state.get('show_verification', False):
             st.divider()
             st.subheader("📋 Verification: Customer Requirement vs Picked Data")
+            _sd = st.session_state['summary_df']
+            if _sd is not None and not _sd.empty:
+                _req_t  = pd.to_numeric(_sd['Requested'], errors='coerce').fillna(0).sum()
+                _pick_t = pd.to_numeric(_sd['Picked'], errors='coerce').fillna(0).sum()
+                _short  = int((_sd['Status'] == 'Shortage').sum())
+                k1, k2, k3, k4, k5 = st.columns(5)
+                k1.metric("Load IDs", _sd['Load ID'].nunique())
+                k2.metric("Requested Qty", f"{_req_t:,.0f}")
+                k3.metric("Picked Qty", f"{_pick_t:,.0f}")
+                k4.metric("Fill Rate", f"{(_pick_t / _req_t * 100) if _req_t else 0:.1f}%")
+                k5.metric("Shortage Lines", _short, delta=None if _short == 0 else f"-{_short}",
+                          delta_color="inverse" if _short else "off")
+                st.caption(f"Pick Strategy: **{st.session_state.get('pick_strategy_used', '')}**")
+
+                f1, f2 = st.columns([1, 3])
+                _only_short = f1.toggle("Shortage පමණක්", value=False, key="ver_only_short")
+                _load_sel = f2.multiselect("Load ID filter", sorted(_sd['Load ID'].astype(str).unique()),
+                                           key="ver_load_filter")
+                _view = _sd.copy()
+                if _only_short:
+                    _view = _view[_view['Status'] == 'Shortage']
+                if _load_sel:
+                    _view = _view[_view['Load ID'].astype(str).isin(_load_sel)]
+
+                def _hl_status(row):
+                    return (['background-color: #ffe0e0'] if row.get('Status') == 'Shortage'
+                            else ['']) * len(row)
+                try:
+                    st.dataframe(_view.astype(str).style.apply(_hl_status, axis=1),
+                                 use_container_width=True, hide_index=True)
+                except Exception:
+                    st.dataframe(_view.astype(str), use_container_width=True, hide_index=True)
             st.info("කරුණාකර පහත Summary එක පරීක්ෂා කර Download කිරීමට පෙර Verify කරන්න.")
-            st.dataframe(st.session_state['summary_df'].astype(str), use_container_width=True)
 
             cannot_rows = st.session_state.get('cannot_pick_rows', [])
             if cannot_rows:
