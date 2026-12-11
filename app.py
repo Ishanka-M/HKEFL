@@ -854,7 +854,29 @@ def get_damage_pallets():
     return pd.DataFrame(columns=['Pallet', 'Damage_Qty'])
 
 
-def reconcile_inventory(inv_df):
+def _pick_id_is_free(v) -> bool:
+    """Pick Id = 0 (හෝ හිස්) → pick කරන්න පුළුවන්. 0 නොවන Pick Id → Körber එකේ pick වෙලා."""
+    s_ = sv(v).strip()
+    if s_ == '':
+        return True
+    try:
+        return float(s_) == 0
+    except (ValueError, TypeError):
+        return False
+
+
+def reconcile_inventory(inv_df, stats=None):
+    """Pick කරන්න පුළුවන් stock එක පමණක් ඉතුරු කරයි:
+      RULE 1 — Pick Id = 0 rows පමණයි (Pick Id ≠ 0 → Körber එකේ දැනටමත් pick වෙලා).
+      RULE 2 — System එකෙන් pick කළ Pallet + Actual Qty එක Pick Id 0 වුනත් ගන්න බෑ:
+               • master_pick_data qty එක pallet එකෙන් අඩු කරයි (කලින් වගේම).
+               • 🐛 FIX: System partial pick එකකින් හැදුනු Gen Pallet ID (…-P0013) එක Körber
+                 එකේ split වෙලා inventory එකේ තියෙනවා නම් — ඒ Gen Pallet එකේ qty එක අඩු කරයි,
+                 original pallet එකෙන් ආයෙත් අඩු කරන්නේ නෑ (Körber එකේ original එකේ දැනටමත්
+                 balance එක විතරයි). කලින් gen pallet එක සම්පූර්ණයෙන් ආයෙත් pick වෙන්න පුළුවන් වුනා.
+      RULE 3 — Damage pallets ඉවත් කරයි."""
+    if stats is None:
+        stats = {}
     inv_df = inv_df.copy()
     inv_df.columns = [str(c).strip() for c in inv_df.columns]
     inv_col_lower = {str(c).strip().lower(): str(c).strip() for c in inv_df.columns}
@@ -863,23 +885,63 @@ def reconcile_inventory(inv_df):
     actual_col = inv_col_lower.get('actual qty', 'Actual Qty')
     if actual_col not in inv_df.columns:
         actual_col = next((c for c in inv_df.columns if 'actual' in c.lower()), actual_col)
+    pick_id_col = inv_col_lower.get('pick id') or inv_col_lower.get('pickid')
 
     inv_df[actual_col] = pd.to_numeric(inv_df[actual_col], errors='coerce').fillna(0)
+    inv_df['_pallet_key'] = inv_df[pallet_col].astype(str).str.strip()
 
+    # ── RULE 1: Pick Id ≠ 0 → exclude ──
+    stats['pick_id_excluded'] = []
+    if pick_id_col and pick_id_col in inv_df.columns:
+        free = inv_df[pick_id_col].map(_pick_id_is_free)
+        stats['pick_id_excluded'] = inv_df.loc[~free, '_pallet_key'].tolist()
+        stats['pick_id_excluded_qty'] = float(inv_df.loc[~free, actual_col].sum())
+        inv_df = inv_df[free].reset_index(drop=True)
+
+    # ── RULE 2: System picks ──
+    stats['gen_excluded'] = {}
+    stats['system_picked'] = {}
     try:
         pick_history = DBManager.read_table("master_pick_data")
-        if not pick_history.empty and 'Actual Qty' in pick_history.columns and 'Pallet' in pick_history.columns:
-            pick_history['Actual Qty'] = pd.to_numeric(pick_history['Actual Qty'], errors='coerce').fillna(0)
-            pick_history['Pallet'] = pick_history['Pallet'].astype(str).str.strip()
-            pick_summary = pick_history.groupby('Pallet')['Actual Qty'].sum().reset_index()
-            pick_summary.columns = ['_pallet_key', 'Total_Picked']
+        part_hist = DBManager.read_table("master_partial_data")
+        inv_pallets = set(inv_df['_pallet_key'])
 
-            inv_df['_pallet_key'] = inv_df[pallet_col].astype(str).str.strip()
-            inv_df = pd.merge(inv_df, pick_summary, on='_pallet_key', how='left')
-            inv_df = inv_df.drop(columns=['_pallet_key'], errors='ignore')
-            inv_df['Total_Picked'] = inv_df['Total_Picked'].fillna(0)
-            inv_df[actual_col] = (inv_df[actual_col] - inv_df['Total_Picked']).clip(lower=0)
-            inv_df = inv_df.drop(columns=['Total_Picked'], errors='ignore')
+        def _q(v):
+            n = pd.to_numeric(sv(v).replace(',', ''), errors='coerce')
+            return round(float(n), 6) if pd.notna(n) else 0.0
+
+        # Körber එකේ split වුනු system partials: gen pallet inventory එකේ තියෙනවා
+        split_keys, gen_picked = {}, {}
+        if not part_hist.empty and {'Pallet', 'Gen Pallet ID', 'Partial Qty'}.issubset(part_hist.columns):
+            for _, r in part_hist.iterrows():
+                pal, gen = sv(r['Pallet']).strip(), sv(r['Gen Pallet ID']).strip()
+                if gen and pal and gen != pal and gen in inv_pallets:
+                    pq = _q(r['Partial Qty'])
+                    gen_picked[gen] = gen_picked.get(gen, 0) + pq
+                    k = (pal, sv(r.get('Load ID', '')).strip().upper(), pq)
+                    split_keys[k] = split_keys.get(k, 0) + 1
+
+        picked = {}
+        if not pick_history.empty and 'Actual Qty' in pick_history.columns and 'Pallet' in pick_history.columns:
+            lcol = 'Generated Load ID' if 'Generated Load ID' in pick_history.columns else None
+            for _, r in pick_history.iterrows():
+                pal = sv(r['Pallet']).strip()
+                q = _q(r['Actual Qty'])
+                if not pal or q <= 0:
+                    continue
+                k = (pal, sv(r[lcol]).strip().upper() if lcol else '', q)
+                if split_keys.get(k, 0) > 0:          # gen pallet එකෙන් අඩු කරයි, original එකෙන් නෑ
+                    split_keys[k] -= 1
+                    continue
+                picked[pal] = picked.get(pal, 0) + q
+
+        for gen, q in gen_picked.items():
+            picked[gen] = picked.get(gen, 0) + q
+        stats['gen_excluded'] = gen_picked
+        stats['system_picked'] = {p: q for p, q in picked.items() if p in inv_pallets}
+
+        if picked:
+            inv_df[actual_col] = (inv_df[actual_col] - inv_df['_pallet_key'].map(picked).fillna(0)).clip(lower=0)
     except Exception as e:
         st.warning(f"Inventory Reconcile Error: {e}")
 
@@ -887,10 +949,11 @@ def reconcile_inventory(inv_df):
         dmg_summary = get_damage_pallets()
         if not dmg_summary.empty:
             damage_pallet_set = set(dmg_summary['Pallet'].astype(str).str.strip().tolist())
-            inv_df = inv_df[~inv_df[pallet_col].astype(str).str.strip().isin(damage_pallet_set)].reset_index(drop=True)
+            inv_df = inv_df[~inv_df['_pallet_key'].isin(damage_pallet_set)].reset_index(drop=True)
     except Exception as e:
         st.warning(f"Damage Exclude Error: {e}")
 
+    inv_df = inv_df.drop(columns=['_pallet_key'], errors='ignore')
     inv_df[actual_col] = pd.to_numeric(inv_df[actual_col], errors='coerce').fillna(0)
     inv_df = inv_df[inv_df[actual_col] > 0].reset_index(drop=True)
     return inv_df
@@ -2383,7 +2446,16 @@ if app_header():
                         hist_save_ok = DBManager.insert_rows("load_history", new_hist_entries)
 
                     inv_original = inv.copy()
-                    inv = reconcile_inventory(inv)
+                    recon_stats = {}
+                    inv = reconcile_inventory(inv, stats=recon_stats)
+                    _pid_x = recon_stats.get('pick_id_excluded', [])
+                    _gen_x = recon_stats.get('gen_excluded', {})
+                    _sys_x = recon_stats.get('system_picked', {})
+                    st.session_state['recon_note'] = (
+                        f"🔒 Pick Id ≠ 0 → excluded pallets **{len(_pid_x)}** · "
+                        f"🔁 System එකෙන් දැනටමත් pick කළ pallets **{len(_sys_x)}** "
+                        f"(qty **{sum(_sys_x.values()):,.0f}** අඩු කළා) · "
+                        f"✂️ Körber එකේ split වුනු system Gen Pallets **{len(_gen_x)}**")
 
                     pick_df, part_df, summ_df = process_picking(inv, req, batch_id, inv_original=inv_original,
                                                                pick_strategy=pick_strategy,
@@ -2410,12 +2482,9 @@ if app_header():
                         inv_orig[orig_actual_col] = pd.to_numeric(inv_orig[orig_actual_col], errors='coerce').fillna(0)
                         inv_orig[orig_sup_col]    = inv_orig[orig_sup_col].apply(norm_sup)
 
-                        mpd_df = DBManager.read_table("master_pick_data")
-                        mpd_picked = {}
-                        if not mpd_df.empty and 'Pallet' in mpd_df.columns and 'Actual Qty' in mpd_df.columns:
-                            mpd_df['Actual Qty'] = pd.to_numeric(mpd_df['Actual Qty'], errors='coerce').fillna(0)
-                            for p, grp in mpd_df.groupby('Pallet'):
-                                mpd_picked[str(p).strip()] = grp['Actual Qty'].sum()
+                        # reconcile_inventory එකේම ගණනය (Gen Pallet split rule එක ඇතුළුව)
+                        mpd_picked = dict(recon_stats.get('system_picked', {}))
+                        pick_id_locked = set(recon_stats.get('pick_id_excluded', []))
 
                         dmg_df    = DBManager.read_table("damage_items")
                         dmg_pallets = set()
@@ -2444,7 +2513,9 @@ if app_header():
                                 avail    = max(0, orig_qty - already)
                                 is_dmg   = pallet in dmg_pallets
 
-                                if is_dmg:
+                                if pallet in pick_id_locked:
+                                    reason = "🔒 Pick Id ≠ 0 — Körber එකේ දැනටමත් pick වෙලා"
+                                elif is_dmg:
                                     reason = "🔴 Damage Item — excluded from picks"
                                 elif already >= orig_qty:
                                     reason = f"✅ Fully picked in previous batch (Picked={int(already)}, Inv={int(orig_qty)})"
@@ -2633,6 +2704,8 @@ if app_header():
         if st.session_state.get('show_verification', False):
             st.divider()
             st.subheader("📋 Verification: Customer Requirement vs Picked Data")
+            if st.session_state.get('recon_note'):
+                st.caption(st.session_state['recon_note'])
             _sd = st.session_state['summary_df']
             if _sd is not None and not _sd.empty:
                 _req_t  = pd.to_numeric(_sd['Requested'], errors='coerce').fillna(0).sum()
@@ -2951,6 +3024,11 @@ if app_header():
         opt_c1, opt_c2 = st.columns(2)
         save_to_db = opt_c1.checkbox(
             "💾 inventory_status DB එකට save කරන්න (clear → insert)", value=True, key="fmt_save_db")
+        use_pending_picks = opt_c1.checkbox(
+            "🕒 System එකෙන් pick කළ, Körber එකේ තවම allocate නොවූ pallets (SC20/HKA නොවන location) "
+            "ATS නොකර Allocated ලෙස පෙන්වන්න (Logic 2b)", value=True, key="fmt_pending_picks",
+            help="master_pick_data එකේ active picks — Location එක තවම U0x / TMP / SB වගේ storage එකක් "
+                 "වුනත් Order NO + Allocated qty පෙන්වයි. ඉතුරු qty එක ATS.")
         loc_sc20 = opt_c2.text_input("SC20 / HKA Location codes", value="SC20,HKA",
                                      key="loc_codes",
                                      help="Pick location, Allocated location — comma වලින් වෙන් කරන්න").strip()
@@ -3110,6 +3188,23 @@ if app_header():
                                 'order':   sv(r.get(mp_o, '')),
                             })
 
+                    # ── [Logic 2b] master_pick_data: pallet → pending picks (Körber එකේ තවම allocate නැති) ──
+                    mpd_by_pallet = {}
+                    if use_pending_picks and not mpd_df.empty:
+                        _bp = _col(mpd_df, 'pallet', 'Pallet')
+                        _bq = _col(mpd_df, 'actual qty', 'Actual Qty')
+                        _bc = _col(mpd_df, 'country name', 'Country Name')
+                        _bo = _col(mpd_df, 'generated load id', 'Generated Load ID')
+                        _bb = _col(mpd_df, 'batch id', 'Batch ID')
+                        for _, r in mpd_df.iloc[::-1].iterrows():          # NEW → OLD
+                            pal = sv(r.get(_bp, ''))
+                            q = _to_num(r.get(_bq, 0))
+                            if pal and q > 0:
+                                mpd_by_pallet.setdefault(pal, []).append({
+                                    'order': sv(r.get(_bo, '')), 'country': sv(r.get(_bc, '')),
+                                    'batch': sv(r.get(_bb, '')) if _bb else '', 'qty': q,
+                                })
+
                     # ── [Logic 3] master_partial_data: (gen_pallet_id, partial_qty) → queue ──
                     part_pool = {}
                     if not part_df.empty:
@@ -3256,7 +3351,7 @@ if app_header():
                         row['COO'] = vendor_country.get(vn.lower(), '') if vn else ''
 
                     out_rows = []
-                    cnt = {'L1': 0, 'L1x': 0, 'L2': 0, 'L3': 0, 'L3x': 0, 'L4': 0, 'L5': 0}
+                    cnt = {'L1': 0, 'L1x': 0, 'L2': 0, 'L2b': 0, 'L3': 0, 'L3x': 0, 'L4': 0, 'L5': 0}
 
                     # ── අලුත් data එකේ ඉදන් පරණ data එකට: inventory reverse order ──
                     inv_records = list(inv_data.iterrows())[::-1]
@@ -3362,6 +3457,40 @@ if app_header():
                                            'දෙකේම Pallet + Qty match වුනේ නෑ')
                             r['_logic'] = 'L3-Unmatched'
                             cnt['L3x'] += 1
+                            set_coo(r)
+                            out_rows.append(r)
+                            continue
+
+                        # ══════════════════════════════════════════════════════
+                        # LOGIC 2b — System එකෙන් pick කළා, Körber එකේ තවම allocate නෑ
+                        #   (Location = U0x / TMP / SB ... , Load Id හිස්)
+                        #   master_pick_data active picks → pick එකකට row එකක් (Allocated),
+                        #   ඉතුරු qty එක ATS. Actual Qty total එක වෙනස් වෙන්නේ නෑ.
+                        # ══════════════════════════════════════════════════════
+                        pend = mpd_by_pallet.get(pallet)
+                        if pend:
+                            remaining = aqty
+                            while pend and remaining > 1e-9:
+                                hit = pend.pop(0)                  # consume NEW → OLD
+                                take = min(hit['qty'], remaining)
+                                r = base_row(inv_row, actual_qty=take)
+                                r['Allocated'] = take
+                                r['Order NO'] = hit['order']
+                                r['Destination Country'] = hit['country'] or lookup_country(hit['order'])
+                                r['Remark'] = (f"System Pick ({hit['batch'] or 'batch'}) — Körber එකේ තවම "
+                                               f"allocate වෙලා නෑ (Location {sv(inv_row.get(_C_LOC, ''))})")
+                                r['Status'] = 'D'
+                                r['_logic'] = 'L2b-PendingPick'
+                                cnt['L2b'] += 1
+                                set_coo(r)
+                                out_rows.append(r)
+                                remaining = round(remaining - take, 6)
+                            if remaining <= 1e-9:
+                                continue
+                            r = base_row(inv_row, actual_qty=remaining)
+                            r['ATS'] = remaining
+                            r['_logic'] = 'L5-ATS'
+                            cnt['L5'] += 1
                             set_coo(r)
                             out_rows.append(r)
                             continue
@@ -3620,7 +3749,7 @@ if app_header():
                     sc1, sc2, sc3, sc4, sc5 = st.columns(5)
                     sc1.metric("Report Lines", len(report_df))
                     sc2.metric(f"Pick Qty ({LOC_PICK})", int(total_pick))
-                    sc3.metric(f"Allocated ({LOC_ALLOC})", int(total_alloc))
+                    sc3.metric(f"Allocated ({LOC_ALLOC} + System Pick)", int(total_alloc))
                     sc4.metric("ATS Qty", int(total_ats))
                     sc5.metric("Damage Qty", int(total_dmg))
 
@@ -3632,6 +3761,9 @@ if app_header():
                                delta_color="inverse")
                     lc4.metric("L4 · Damage", cnt['L4'])
                     lc5.metric("L5 · ATS", cnt['L5'])
+                    if cnt['L2b']:
+                        st.info(f"🕒 **Logic 2b:** System එකෙන් pick කළ, Körber එකේ තවම allocate නොවූ pick lines "
+                                f"**{cnt['L2b']}** ක් — Allocated + Order NO සමඟ පෙන්වයි (Remark: 'System Pick …').")
 
                     if qty_match:
                         st.success(f"✅ Qty Match: Inventory({int(inv_total_qty)}) = Report({int(rpt_total_qty)})")
@@ -3764,6 +3896,7 @@ if app_header():
                             ('Logic 1 — SC20 Picked (matched)', cnt['L1']),
                             ('Logic 1 — SC20 Unmatched', cnt['L1x']),
                             ('Logic 2 — master_pick_data match', cnt['L2']),
+                            ('Logic 2b — System Pick (Körber pending)', cnt['L2b']),
                             ('Logic 3 — master_partial_data match', cnt['L3']),
                             ('Logic 3 — Unmatched', cnt['L3x']),
                             ('Logic 4 — Damage', cnt['L4']),
