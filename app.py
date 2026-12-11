@@ -904,13 +904,15 @@ def reconcile_inventory(inv_df):
 #   ඇතුලේ logic එක පරණ canonical නම් වලින්ම වැඩ කරයි (SO Number, PICK QTY ...).
 # ══════════════════════════════════════════════════════════════════════════════
 REQ_TEMPLATE_COLS = ['Product UPC', 'Prod Code', 'Prod Name', 'Clr Name', 'SKU Size',
-                     'Cust Code', 'Cust Name', 'SO Cust Order Number', 'Country Name',
-                     'SO SKU Linked Qty', 'Shipent Mode']
+                     'Cust Code', 'Cust Name', 'SO Cust Order Number', 'SO Number',
+                     'Country Name', 'SO SKU Linked Qty', 'Shipent Mode']
 
 # canonical (logic එක use කරන නම) → file එකේ තිබිය හැකි නම් (පළමුව ගැලපෙන එක ගනී)
 REQ_COLUMN_ALIASES = {
-    'SO Number':            ['SO Cust Order Number', 'SO Number', 'Cust Order Number',
-                             'SO No', 'Sales Order'],
+    # SO Number column එක තියෙනවා නම් එයම (Load ID = SO-<SO Number>-...) — පරණ විදිහටම.
+    # නැත්නම් පමණක් SO Cust Order Number fallback එකක් ලෙස.
+    'SO Number':            ['SO Number', 'SO No', 'Sales Order',
+                             'SO Cust Order Number', 'Cust Order Number'],
     'Country Name':         ['Country Name', 'Country', 'Destination Country'],
     'SHIP MODE: (SEA/AIR)': ['Shipent Mode', 'Shipment Mode', 'SHIP MODE: (SEA/AIR)',
                              'Ship Mode', 'Shipping Mode'],
@@ -918,7 +920,8 @@ REQ_COLUMN_ALIASES = {
     'PICK QTY':             ['SO SKU Linked Qty', 'PICK QTY', 'Pick Quantity', 'Order Qty', 'Qty'],
 }
 # Logic එකට අවශ්‍ය නැති, නමුත් Summary / Excel එකේ පෙන්වන info columns
-REQ_INFO_COLS = ['Prod Code', 'Prod Name', 'Clr Name', 'SKU Size', 'Cust Code', 'Cust Name']
+REQ_INFO_COLS = ['Prod Code', 'Prod Name', 'Clr Name', 'SKU Size', 'Cust Code', 'Cust Name',
+                 'SO Cust Order Number']
 
 
 def _norm_col_key(name) -> str:
@@ -943,7 +946,7 @@ def resolve_req_columns(df: pd.DataFrame):
                 rename_map[hit] = canon
     for info in REQ_INFO_COLS:
         hit = norm_to_actual.get(_norm_col_key(info))
-        if hit is not None and hit != info:
+        if hit is not None and hit != info and hit not in rename_map:
             rename_map[hit] = info
     return rename_map, found, missing
 
@@ -954,7 +957,7 @@ def build_req_template() -> bytes:
         'Product UPC': '657001381999', 'Prod Code': 'HAT53298', 'Prod Name': 'Example Hat',
         'Clr Name': 'Natural/White', 'SKU Size': 'OS', 'Cust Code': 'TRN2',
         'Cust Name': 'HK Colombo > Main HK', 'SO Cust Order Number': 'SS27 RTL CMB',
-        'Country Name': 'Australia', 'SO SKU Linked Qty': 10, 'Shipent Mode': 'PBC',
+        'SO Number': '27435', 'Country Name': 'Australia', 'SO SKU Linked Qty': 10, 'Shipent Mode': 'PBC',
     }], columns=REQ_TEMPLATE_COLS)
     out = io.BytesIO()
     with pd.ExcelWriter(out, engine='xlsxwriter') as w:
@@ -975,6 +978,9 @@ def build_req_template() -> bytes:
 # දෙවර්ගයම (day-first) එනවා. 01/01/1900 = හිස් date (WMS default) ලෙස සලකයි.
 # Parse නොවන / හිස් dates FIFO order එකේ අන්තිමට යයි.
 # ══════════════════════════════════════════════════════════════════════════════
+# ── Load ID Ship Mode prefix: PBC → P, AIR → A, SEA → S (වෙනත් ඒවා → මුල් අකුරු 3) ──
+SHIP_MODE_PREFIX = {'PBC': 'P', 'AIR': 'A', 'SEA': 'S'}
+
 PICK_STRATEGIES = {
     'FIFO': '📅 FIFO — පරණම Fifo Date එක මුලින් (Recommended)',
     'LEGACY': '📦 Largest Qty First — පරණ ක්‍රමය (Fifo Date නොසලකයි)',
@@ -1392,9 +1398,9 @@ if app_header():
             lid_space_mode = oc4.selectbox(
                 "Load ID එකේ SO Number spaces",
                 ["keep", "dash", "remove"],
-                format_func=lambda k: {"keep": "එලෙසම තබන්න (SO-SS27 RTL CMB-PBC-001)",
-                                       "dash": "'-' කරන්න (SO-SS27-RTL-CMB-PBC-001)",
-                                       "remove": "ඉවත් කරන්න (SO-SS27RTLCMB-PBC-001)"}[k],
+                format_func=lambda k: {"keep": "එලෙසම තබන්න (SO-SS27 RTL CMB-P-001)",
+                                       "dash": "'-' කරන්න (SO-SS27-RTL-CMB-P-001)",
+                                       "remove": "ඉවත් කරන්න (SO-SS27RTLCMB-P-001)"}[k],
                 key="opt_lid_space")
             add_req_sheet = st.checkbox("Excel report එකට Load ID සහිත Requirement sheet එකක් එකතු කරන්න",
                                         value=True, key="opt_req_sheet")
@@ -1550,7 +1556,8 @@ if app_header():
 
                     hist_df = DBManager.read_table("load_history")
 
-                    req['SO Number']           = req['SO Number'].astype(str).str.strip()
+                    # 27435.0 → 27435 (Excel number column එකේ හිස් cell එකක් තිබුනොත් float වේ)
+                    req['SO Number']           = req['SO Number'].astype(str).str.strip().str.replace(r'\.0+$', '', regex=True)
                     req['Country Name']        = req['Country Name'].astype(str).str.strip()
                     req['SHIP MODE: (SEA/AIR)'] = req['SHIP MODE: (SEA/AIR)'].astype(str).str.strip()
                     req['Group'] = req['SO Number'] + "_" + req['Country Name'] + "_" + req['SHIP MODE: (SEA/AIR)']
@@ -1563,7 +1570,7 @@ if app_header():
                         for _, hist_row in hist_df.iterrows():
                             so = str(hist_row.get('SO Number', '')).strip()
                             ship_m = str(hist_row.get('SHIP MODE', '')).strip().upper()
-                            ship_p = {'SEA': 'S', 'AIR': 'A'}.get(ship_m, ship_m[:3] if ship_m else 'X')
+                            ship_p = SHIP_MODE_PREFIX.get(ship_m, ship_m[:3] if ship_m else 'X')
                             so_ship_k = f"{so}_{ship_p}"
                             so_counts[so_ship_k] = so_counts.get(so_ship_k, 0) + 1
 
@@ -1582,8 +1589,8 @@ if app_header():
                     for group, data in req.groupby('Group'):
                         so_num    = data['SO Number'].iloc[0]
                         ship_mode_val = str(data['SHIP MODE: (SEA/AIR)'].iloc[0]).strip().upper()
-                        # ── Ship Mode prefix: SEA → S, AIR → A, others → first 3 chars ──
-                        ship_prefix = {'SEA': 'S', 'AIR': 'A'}.get(ship_mode_val, ship_mode_val[:3] if ship_mode_val else 'X')
+                        # ── Ship Mode prefix: PBC → P, AIR → A, SEA → S, others → first 3 chars ──
+                        ship_prefix = SHIP_MODE_PREFIX.get(ship_mode_val, ship_mode_val[:3] if ship_mode_val else 'X')
                         # ── Track count per SO + Ship Mode combination ──
                         so_ship_key = f"{so_num}_{ship_prefix}"
                         base_count  = so_counts.get(so_ship_key, 0)
